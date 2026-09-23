@@ -1,6 +1,7 @@
 package quikstop
 
 import (
+	"github.com/v-e-r-n/quikstop/cache"
 	"github.com/v-e-r-n/quikstop/cors"
 	"github.com/v-e-r-n/quikstop/db"
 	"github.com/v-e-r-n/quikstop/events"
@@ -185,3 +186,43 @@ var (
 	WithRole            = rbac.WithRole
 	RoleFromContext     = rbac.RoleFromContext
 )
+
+// -----------------------------------------------------------------------------
+// Cache (quikstop/cache)
+// -----------------------------------------------------------------------------
+
+type Cache = cache.Cache
+type UniversalCache = cache.Cache
+type TypedCache[T any] = cache.TypedCache[T]
+type CacheMemoryOptions = cache.MemoryOptions
+type CacheRedisOptions = cache.RedisOptions
+type CacheMemcachedOptions = cache.MemcachedOptions
+
+var (
+	ErrCacheNotFound    = cache.ErrNotFound
+	ErrCacheClosed      = cache.ErrClosed
+	ErrInvalidCacheDest = cache.ErrInvalidDest
+
+	OpenUniversalCache      = cache.OpenUniversal
+	NewUniversalMemoryCache = cache.NewMemory
+	NewRedisCache           = cache.NewRedis
+	NewMemcachedCache       = cache.NewMemcached
+)
+
+// OpenCache opens a cache from DSN and returns a type-safe generic TypedCache[T].
+func OpenCache[T any](dsn string) (*TypedCache[T], error) {
+	return cache.Open[T](dsn)
+}
+
+// NewMemoryCache creates a type-safe in-memory TypedCache[T].
+func NewMemoryCache[T any](opts ...CacheMemoryOptions) *TypedCache[T] {
+	return cache.Typed[T](cache.NewMemory(opts...))
+}
+
+// WrapTypedCache wraps an existing universal Cache instance into a TypedCache[T].
+func WrapTypedCache[T any](c Cache) *TypedCache[T] {
+	return cache.Typed[T](c)
+}
+
+
+
