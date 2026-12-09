@@ -4,12 +4,22 @@ import (
 	"database/sql"
 	"fmt"
 	"io/fs"
+	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pressly/goose/v3"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
+)
+
+const (
+	defaultPGMaxOpenConns = 15
+	defaultPGMaxIdleConns = 15
+	defaultPGMaxLifetime  = 30 * time.Minute
+	defaultPGMaxIdleTime  = 5 * time.Minute
 )
 
 // DB wraps standard library database/sql connection pool and embeds the Binder interface.
@@ -50,6 +60,15 @@ func Connect(connStr string) (*DB, error) {
 	dbConn, err := sql.Open(driver, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database connection: %w", err)
+	}
+
+	// Configure connection pooling for PostgreSQL (sane defaults with env overrides)
+	if dialect == DialectPostgres {
+		maxOpen, maxIdle := resolvePGPoolLimits()
+		dbConn.SetMaxOpenConns(maxOpen)
+		dbConn.SetMaxIdleConns(maxIdle)
+		dbConn.SetConnMaxLifetime(defaultPGMaxLifetime)
+		dbConn.SetConnMaxIdleTime(defaultPGMaxIdleTime)
 	}
 
 	if err := dbConn.Ping(); err != nil {
@@ -95,4 +114,27 @@ func (d *DB) Migrate(embedFS fs.FS, dir string) error {
 	}
 
 	return nil
+}
+
+func envPositiveInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+// resolvePGPoolLimits computes the PostgreSQL MaxOpenConns and MaxIdleConns
+// from DB_MAX_OPEN_CONNS / DB_MAX_IDLE_CONNS with safe defaults.
+func resolvePGPoolLimits() (maxOpen, maxIdle int) {
+	maxOpen = envPositiveInt("DB_MAX_OPEN_CONNS", defaultPGMaxOpenConns)
+	maxIdle = envPositiveInt("DB_MAX_IDLE_CONNS", defaultPGMaxIdleConns)
+	if maxIdle > maxOpen {
+		maxIdle = maxOpen
+	}
+	return maxOpen, maxIdle
 }
