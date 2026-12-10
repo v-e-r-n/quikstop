@@ -85,6 +85,7 @@ var (
 	AuthMiddleware          = jwt.Middleware
 	WithScopeHeaders        = jwt.WithScopeHeaders
 	WithScopeQueryParams    = jwt.WithScopeQueryParams
+	WithQueryToken          = jwt.WithQueryToken
 	WithoutQueryToken       = jwt.WithoutQueryToken
 	UserIDFromContext       = jwt.UserIDFromContext
 	ScopeIDFromContext      = jwt.ScopeIDFromContext

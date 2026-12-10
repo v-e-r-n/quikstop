@@ -160,6 +160,14 @@ func WithScopeQueryParams(params ...string) MiddlewareOption {
 	}
 }
 
+// WithQueryToken enables extracting JWT tokens from the ?token= URL query parameter
+// (for SSE EventSource / WebSocket endpoints that cannot set Authorization headers).
+func WithQueryToken() MiddlewareOption {
+	return func(c *middlewareConfig) {
+		c.queryToken = true
+	}
+}
+
 // WithoutQueryToken disables extracting JWT tokens from ?token= URL query parameter.
 func WithoutQueryToken() MiddlewareOption {
 	return func(c *middlewareConfig) {
@@ -168,12 +176,11 @@ func WithoutQueryToken() MiddlewareOption {
 }
 
 // Middleware returns an HTTP authentication middleware validating HS256 JWT tokens.
+// By default, tokens are read only from Authorization: Bearer headers (use WithQueryToken
+// to opt in to ?token=), and ScopeID is populated strictly from signed JWT claims (use
+// WithScopeHeaders / WithScopeQueryParams to opt in to request-supplied scope fallbacks).
 func Middleware(secret []byte, opts ...MiddlewareOption) func(http.Handler) http.Handler {
-	cfg := middlewareConfig{
-		scopeHeaders: []string{"X-Organization-Id", "X-Squad-Id"},
-		scopeParams:  []string{"org_id", "squad_id"},
-		queryToken:   true,
-	}
+	cfg := middlewareConfig{}
 	for _, opt := range opts {
 		opt(&cfg)
 	}
