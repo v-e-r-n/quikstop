@@ -3,80 +3,114 @@ package limiter
 import (
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 )
 
-// GetClientIP extracts the client IP address from the request headers using prioritized fallback.
+// defaultTrustedProxies matches private and loopback networks (Rails ActionDispatch::RemoteIp pattern).
+var defaultTrustedProxies = parseTrustedProxies([]string{
+	"127.0.0.0/8",
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"::1/128",
+	"fc00::/7",
+})
+
+// GetClientIP extracts the client IP address using the default trusted proxy set
+// (private and loopback networks). If r.RemoteAddr is not a trusted proxy, all
+// forwarding headers are ignored and r.RemoteAddr is returned directly.
 func GetClientIP(r *http.Request) string {
-	// 1. Cloudflare CDN Headers
-	if cfIP := r.Header.Get("CF-Connecting-IP"); cfIP != "" {
-		if ip := net.ParseIP(strings.TrimSpace(cfIP)); ip != nil {
-			return ip.String()
-		}
-	}
-	if trueIP := r.Header.Get("True-Client-IP"); trueIP != "" {
-		if ip := net.ParseIP(strings.TrimSpace(trueIP)); ip != nil {
-			return ip.String()
-		}
-	}
-
-	// 2. X-Forwarded-For (XFF) multi-hop header (parse right-to-left for first public IP)
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
-		var firstPrivate string
-		for i := len(parts) - 1; i >= 0; i-- {
-			part := strings.TrimSpace(parts[i])
-			if host, _, err := net.SplitHostPort(part); err == nil {
-				part = host
-			}
-			ip := net.ParseIP(part)
-			if ip != nil {
-				if !isPrivateIP(ip) {
-					return ip.String()
-				}
-				if firstPrivate == "" {
-					firstPrivate = ip.String()
-				}
-			}
-		}
-		if firstPrivate != "" {
-			return firstPrivate
-		}
-	}
-
-	// 3. X-Real-IP
-	if realIP := r.Header.Get("X-Real-IP"); realIP != "" {
-		if ip := net.ParseIP(strings.TrimSpace(realIP)); ip != nil {
-			return ip.String()
-		}
-	}
-
-	// 4. Fallback to TCP Socket RemoteAddr
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		if ip := net.ParseIP(host); ip != nil {
-			return ip.String()
-		}
-		return host
-	}
-	return r.RemoteAddr
+	return extractClientIP(r, defaultTrustedProxies, nil)
 }
 
-// isPrivateIP checks if an IP belongs to private/loopback/link-local ranges.
-func isPrivateIP(ip net.IP) bool {
-	if ip == nil {
-		return true
+func extractClientIP(r *http.Request, trusted []netip.Prefix, headers []string) string {
+	peerAddr, ok := parseAddr(r.RemoteAddr)
+	if !ok {
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			return host
+		}
+		return r.RemoteAddr
 	}
-	if ip.IsLoopback() {
-		return true
+
+	// Only trust forwarding headers when the immediate TCP peer is a trusted proxy.
+	if !isTrustedProxy(peerAddr, trusted) {
+		return peerAddr.String()
 	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-		return true
+
+	// 1. Check explicitly opted-in IP headers (e.g. WithHeader("CF-Connecting-IP")).
+	for _, h := range headers {
+		if val := r.Header.Get(h); val != "" {
+			if addr, ok := parseAddr(val); ok {
+				return addr.String()
+			}
+		}
 	}
-	if ip4 := ip.To4(); ip4 != nil {
-		return ip4[0] == 10 ||
-			(ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31) ||
-			(ip4[0] == 192 && ip4[1] == 168)
+
+	// 2. Walk X-Forwarded-For right-to-left, stripping trusted proxy hops and stopping
+	// at the first untrusted IP.
+	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+		parts := strings.Split(xff, ",")
+		var rightmostTrusted string
+		for i := len(parts) - 1; i >= 0; i-- {
+			addr, ok := parseAddr(parts[i])
+			if !ok {
+				continue
+			}
+			if !isTrustedProxy(addr, trusted) {
+				return addr.String()
+			}
+			if rightmostTrusted == "" {
+				rightmostTrusted = addr.String()
+			}
+		}
+		if rightmostTrusted != "" {
+			return rightmostTrusted
+		}
 	}
-	return len(ip) == 16 && ip[0] == 0xfd
+
+	return peerAddr.String()
+}
+
+func parseAddr(raw string) (netip.Addr, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Addr{}, false
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func parseTrustedProxies(cidrs []string) []netip.Prefix {
+	prefixes := make([]netip.Prefix, 0, len(cidrs))
+	for _, raw := range cidrs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(s); err == nil {
+			prefixes = append(prefixes, p)
+			continue
+		}
+		if addr, err := netip.ParseAddr(s); err == nil {
+			addr = addr.Unmap()
+			prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+		}
+	}
+	return prefixes
+}
+
+func isTrustedProxy(addr netip.Addr, trusted []netip.Prefix) bool {
+	for _, p := range trusted {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }

@@ -112,6 +112,8 @@ var (
 	WithMaxClients      = limiter.WithMaxClients
 	WithOverflowPolicy  = limiter.WithOverflowPolicy
 	WithIPExtractor     = limiter.WithIPExtractor
+	WithTrustedProxies  = limiter.WithTrustedProxies
+	WithHeader          = limiter.WithHeader
 )
 
 // -----------------------------------------------------------------------------

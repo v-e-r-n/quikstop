@@ -150,3 +150,118 @@ func TestLimiter_HardeningGuards(t *testing.T) {
 		t.Fatal("expected evicted 10.0.0.2 to get a fresh bucket")
 	}
 }
+
+func TestGetClientIP_TrustedProxiesAndHeaders(t *testing.T) {
+	t.Run("untrusted RemoteAddr ignores all forwarding headers", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = "198.51.100.10:54321"
+		req.Header.Set("CF-Connecting-IP", "203.0.113.1")
+		req.Header.Set("True-Client-IP", "203.0.113.2")
+		req.Header.Set("X-Real-IP", "203.0.113.3")
+		req.Header.Set("X-Forwarded-For", "203.0.113.4")
+
+		if got := limiter.GetClientIP(req); got != "198.51.100.10" {
+			t.Fatalf("expected 198.51.100.10, got %s", got)
+		}
+	})
+
+	t.Run("trusted private RemoteAddr walks XFF right-to-left and ignores spoofed headers by default", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = "10.0.0.5:8080"
+		req.Header.Set("CF-Connecting-IP", "203.0.113.99")
+		req.Header.Set("X-Forwarded-For", "1.1.1.1, 198.51.100.20, 172.16.0.4")
+
+		// Rightmost untrusted IP is 198.51.100.20 (172.16.0.4 is stripped as private; 1.1.1.1 is client-spoofed).
+		if got := limiter.GetClientIP(req); got != "198.51.100.20" {
+			t.Fatalf("expected 198.51.100.20, got %s", got)
+		}
+	})
+
+	t.Run("IPv4-mapped IPv6 private RemoteAddr is treated as trusted", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = "[::ffff:10.0.0.5]:8080"
+		req.Header.Set("X-Forwarded-For", "198.51.100.42")
+
+		if got := limiter.GetClientIP(req); got != "198.51.100.42" {
+			t.Fatalf("expected 198.51.100.42, got %s", got)
+		}
+	})
+
+	t.Run("WithHeader honors opt-in header only from trusted proxy", func(t *testing.T) {
+		var seen []string
+		lim := limiter.New(0.01, 1,
+			limiter.WithHeader("CF-Connecting-IP"),
+			limiter.WithOnLimit(func(ip string, r *http.Request) {
+				seen = append(seen, ip)
+			}),
+		)
+		defer lim.Close()
+		mw := limiter.Handler(lim)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		// From trusted private proxy -> honors CF-Connecting-IP
+		reqTrusted := httptest.NewRequest("GET", "/", nil)
+		reqTrusted.RemoteAddr = "10.0.0.2:1234"
+		reqTrusted.Header.Set("CF-Connecting-IP", "203.0.113.7")
+		mw.ServeHTTP(httptest.NewRecorder(), reqTrusted)
+		mw.ServeHTTP(httptest.NewRecorder(), reqTrusted)
+		if len(seen) != 1 || seen[0] != "203.0.113.7" {
+			t.Fatalf("expected onLimit IP 203.0.113.7, got %v", seen)
+		}
+
+		// From untrusted public IP -> ignores CF-Connecting-IP, keys by RemoteAddr
+		reqUntrusted := httptest.NewRequest("GET", "/", nil)
+		reqUntrusted.RemoteAddr = "198.51.100.88:1234"
+		reqUntrusted.Header.Set("CF-Connecting-IP", "203.0.113.99")
+		mw.ServeHTTP(httptest.NewRecorder(), reqUntrusted)
+		mw.ServeHTTP(httptest.NewRecorder(), reqUntrusted)
+		if len(seen) != 2 || seen[1] != "198.51.100.88" {
+			t.Fatalf("expected onLimit IP 198.51.100.88, got %v", seen)
+		}
+	})
+
+	t.Run("WithTrustedProxies custom CIDR and empty disables proxy trust", func(t *testing.T) {
+		var limitedIP string
+		lim := limiter.New(0.01, 1,
+			limiter.WithTrustedProxies("203.0.113.0/24"),
+			limiter.WithHeader("CF-Connecting-IP"),
+			limiter.WithOnLimit(func(ip string, r *http.Request) {
+				limitedIP = ip
+			}),
+		)
+		defer lim.Close()
+		mw := limiter.Handler(lim)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = "203.0.113.5:443"
+		req.Header.Set("CF-Connecting-IP", "198.51.100.55")
+		mw.ServeHTTP(httptest.NewRecorder(), req)
+		mw.ServeHTTP(httptest.NewRecorder(), req)
+		if limitedIP != "198.51.100.55" {
+			t.Fatalf("expected 198.51.100.55 from custom trusted proxy, got %s", limitedIP)
+		}
+
+		// Empty WithTrustedProxies() ignores XFF even from 127.0.0.1
+		strict := limiter.New(0.01, 1,
+			limiter.WithTrustedProxies(),
+			limiter.WithOnLimit(func(ip string, r *http.Request) {
+				limitedIP = ip
+			}),
+		)
+		defer strict.Close()
+		strictMW := limiter.Handler(strict)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		reqLocal := httptest.NewRequest("GET", "/", nil)
+		reqLocal.RemoteAddr = "127.0.0.1:1234"
+		reqLocal.Header.Set("X-Forwarded-For", "198.51.100.77")
+		strictMW.ServeHTTP(httptest.NewRecorder(), reqLocal)
+		strictMW.ServeHTTP(httptest.NewRecorder(), reqLocal)
+		if limitedIP != "127.0.0.1" {
+			t.Fatalf("expected 127.0.0.1 when trusted proxies empty, got %s", limitedIP)
+		}
+	})
+}

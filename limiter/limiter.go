@@ -3,6 +3,8 @@ package limiter
 import (
 	"container/list"
 	"net/http"
+	"net/netip"
+	"strings"
 	"sync"
 	"time"
 )
@@ -61,11 +63,33 @@ func WithOverflowPolicy(policy OverflowPolicy) Option {
 }
 
 // WithIPExtractor sets a custom function to extract the client key/IP from an HTTP request.
-// Defaults to GetClientIP.
+// When set, it overrides trusted proxy and header-based extraction.
 func WithIPExtractor(fn func(*http.Request) string) Option {
 	return func(l *Limiter) {
 		if fn != nil {
 			l.ipExtractor = fn
+		}
+	}
+}
+
+// WithTrustedProxies configures the CIDR ranges or IP addresses trusted to supply
+// forwarding headers (such as X-Forwarded-For or headers added via WithHeader).
+// Defaults to private and loopback networks (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12,
+// 192.168.0.0/16, ::1/128, fc00::/7). Passing no arguments disables trusting any proxy.
+func WithTrustedProxies(cidrs ...string) Option {
+	return func(l *Limiter) {
+		l.trustedProxies = parseTrustedProxies(cidrs)
+	}
+}
+
+// WithHeader opts in to reading the client IP from a specific request header
+// (for example, "CF-Connecting-IP", "True-Client-IP", or "X-Real-IP") before
+// falling back to X-Forwarded-For. The header is only honored when r.RemoteAddr
+// belongs to a trusted proxy. May be called multiple times in priority order.
+func WithHeader(name string) Option {
+	return func(l *Limiter) {
+		if h := strings.TrimSpace(name); h != "" {
+			l.ipHeaders = append(l.ipHeaders, h)
 		}
 	}
 }
@@ -90,6 +114,8 @@ type Limiter struct {
 	cleanupInterval time.Duration
 	onLimit         func(ip string, r *http.Request)
 	ipExtractor     func(*http.Request) string
+	trustedProxies  []netip.Prefix
+	ipHeaders       []string
 	stopCh          chan struct{}
 	closeOnce       sync.Once
 }
@@ -107,7 +133,7 @@ func New(rate float64, burst float64, opts ...Option) *Limiter {
 		maxClients:      defaultMaxClients,
 		overflowPolicy:  OverflowEvictLRU,
 		cleanupInterval: defaultCleanupInterval,
-		ipExtractor:     GetClientIP,
+		trustedProxies:  defaultTrustedProxies,
 		stopCh:          make(chan struct{}),
 	}
 
@@ -130,7 +156,7 @@ func (l *Limiter) extractIP(r *http.Request) string {
 	if l.ipExtractor != nil {
 		return l.ipExtractor(r)
 	}
-	return GetClientIP(r)
+	return extractClientIP(r, l.trustedProxies, l.ipHeaders)
 }
 
 // Allow checks if the client IP is allowed to perform a request.
