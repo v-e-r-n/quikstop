@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"math/big"
+	"sync"
 	"time"
 )
 
@@ -31,6 +32,7 @@ type Config struct {
 
 // Keeper coordinates OTP request and verification flows.
 type Keeper struct {
+	mu        sync.Mutex
 	store     Store
 	deliverer Deliverer
 	cfg       Config
@@ -80,6 +82,9 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 
 // Verify checks the provided code against the store, handles retry counts, and cleans up on success.
 func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (bool, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
 	meta, err := k.store.Get(ctx, recipient)
 	if err != nil {
 		return false, err

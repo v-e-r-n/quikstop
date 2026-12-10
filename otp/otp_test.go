@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,5 +180,39 @@ func TestHTTPHandler(t *testing.T) {
 	json.NewDecoder(w2.Body).Decode(&errResp)
 	if errResp["error"] != "invalid_code" {
 		t.Errorf("Expected 'invalid_code' error response payload, got: %s", errResp["error"])
+	}
+}
+
+func TestKeeper_ConcurrentVerify_SingleUse(t *testing.T) {
+	store := otp.NewMemoryStore()
+	deliverer := &mockDeliverer{}
+	keeper := otp.New(store, deliverer, otp.Config{
+		CodeLength: 6,
+		TTL:        5 * time.Minute,
+		MaxRetries: 3,
+	})
+
+	ctx := context.Background()
+	recipient := "race@example.com"
+	if err := keeper.Knock(ctx, recipient); err != nil {
+		t.Fatalf("Knock: %v", err)
+	}
+	code := deliverer.lastCode
+
+	var successes atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ok, err := keeper.Verify(ctx, recipient, code); ok && err == nil {
+				successes.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := successes.Load(); got != 1 {
+		t.Fatalf("expected single-use OTP to succeed exactly once under concurrency, got %d", got)
 	}
 }

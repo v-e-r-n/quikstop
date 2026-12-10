@@ -48,16 +48,15 @@ func (s *memoryStore) Set(ctx context.Context, key string, meta TokenMetadata) e
 }
 
 func (s *memoryStore) Get(ctx context.Context, key string) (TokenMetadata, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	meta, ok := s.tokens[key]
 	if !ok {
 		return TokenMetadata{}, ErrNotFound
 	}
 	if time.Now().After(meta.ExpiresAt) {
-		// Clean up dynamically
-		go func() { _ = s.Delete(context.Background(), key) }()
+		delete(s.tokens, key)
 		return TokenMetadata{}, ErrExpired
 	}
 	return meta, nil
