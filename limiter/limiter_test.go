@@ -125,4 +125,28 @@ func TestLimiter_HardeningGuards(t *testing.T) {
 	if rr1.Code != http.StatusOK || rr2.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 200 then 429 with custom extractor, got %d then %d", rr1.Code, rr2.Code)
 	}
+
+	// 4. OverflowEvictLRU evicts the least-recently-used IP instead of rejecting
+	lruLim := limiter.New(0.01, 1, limiter.WithMaxClients(2), limiter.WithOverflowPolicy(limiter.OverflowEvictLRU))
+	defer lruLim.Close()
+	if !lruLim.Allow("10.0.0.1") {
+		t.Fatal("expected 10.0.0.1 allowed")
+	}
+	if !lruLim.Allow("10.0.0.2") {
+		t.Fatal("expected 10.0.0.2 allowed")
+	}
+	// Touch 10.0.0.1 so 10.0.0.2 becomes the least-recently-used entry
+	_ = lruLim.Allow("10.0.0.1")
+	// 10.0.0.3 should evict 10.0.0.2 and succeed
+	if !lruLim.Allow("10.0.0.3") {
+		t.Fatal("expected 10.0.0.3 allowed via LRU eviction")
+	}
+	// 10.0.0.1 should still be tracked and rate-limited
+	if lruLim.Allow("10.0.0.1") {
+		t.Fatal("expected 10.0.0.1 to remain tracked and rate-limited")
+	}
+	// 10.0.0.2 was evicted, so it gets a fresh bucket
+	if !lruLim.Allow("10.0.0.2") {
+		t.Fatal("expected evicted 10.0.0.2 to get a fresh bucket")
+	}
 }

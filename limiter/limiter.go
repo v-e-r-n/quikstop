@@ -1,6 +1,7 @@
 package limiter
 
 import (
+	"container/list"
 	"net/http"
 	"sync"
 	"time"
@@ -10,6 +11,16 @@ const (
 	defaultCleanupInterval = 5 * time.Minute
 	defaultIdleTTL         = 15 * time.Minute
 	defaultMaxClients      = 100_000
+)
+
+// OverflowPolicy defines how the Limiter behaves when maxClients is reached and no idle entries remain.
+type OverflowPolicy int
+
+const (
+	// OverflowReject rejects new unknown client IPs (fail-closed, 429) when the map is full.
+	OverflowReject OverflowPolicy = iota
+	// OverflowEvictLRU evicts the least-recently-used client IP (NGINX limit_req_zone style) to make room.
+	OverflowEvictLRU
 )
 
 // Option allows configuring the rate Limiter.
@@ -33,12 +44,19 @@ func WithCleanupInterval(d time.Duration) Option {
 }
 
 // WithMaxClients sets the maximum number of tracked client IPs in memory.
-// When the cap is reached, idle entries are pruned first; if still full, new IPs are rejected.
 func WithMaxClients(max int) Option {
 	return func(l *Limiter) {
 		if max > 0 {
 			l.maxClients = max
 		}
+	}
+}
+
+// WithOverflowPolicy configures behavior when maxClients is reached and no idle entries can be pruned.
+// Defaults to OverflowReject.
+func WithOverflowPolicy(policy OverflowPolicy) Option {
+	return func(l *Limiter) {
+		l.overflowPolicy = policy
 	}
 }
 
@@ -54,17 +72,21 @@ func WithIPExtractor(fn func(*http.Request) string) Option {
 
 // clientState tracks rate-limiting tokens for a single client IP.
 type clientState struct {
+	ip         string
 	tokens     float64
 	lastRefill time.Time
+	lruElem    *list.Element
 }
 
 // Limiter is an in-memory token-bucket rate limiter.
 type Limiter struct {
 	mu              sync.Mutex
 	clients         map[string]*clientState
+	lru             *list.List
 	rate            float64 // tokens refilled per second
 	burst           float64 // bucket capacity
 	maxClients      int
+	overflowPolicy  OverflowPolicy
 	cleanupInterval time.Duration
 	onLimit         func(ip string, r *http.Request)
 	ipExtractor     func(*http.Request) string
@@ -79,9 +101,11 @@ func New(rate float64, burst float64, opts ...Option) *Limiter {
 	}
 	l := &Limiter{
 		clients:         make(map[string]*clientState),
+		lru:             list.New(),
 		rate:            rate,
 		burst:           burst,
 		maxClients:      defaultMaxClients,
+		overflowPolicy:  OverflowReject,
 		cleanupInterval: defaultCleanupInterval,
 		ipExtractor:     GetClientIP,
 		stopCh:          make(chan struct{}),
@@ -124,15 +148,23 @@ func (l *Limiter) Allow(ip string) bool {
 		if l.maxClients > 0 && len(l.clients) >= l.maxClients {
 			l.pruneLocked(now)
 			if len(l.clients) >= l.maxClients {
-				return false
+				if l.overflowPolicy != OverflowEvictLRU {
+					return false
+				}
+				l.evictOldestLocked()
 			}
 		}
-		l.clients[ip] = &clientState{
+		state := &clientState{
+			ip:         ip,
 			tokens:     l.burst - 1,
 			lastRefill: now,
 		}
+		state.lruElem = l.lru.PushFront(state)
+		l.clients[ip] = state
 		return true
 	}
+
+	l.lru.MoveToFront(c.lruElem)
 
 	elapsed := now.Sub(c.lastRefill).Seconds()
 	c.lastRefill = now
@@ -148,10 +180,25 @@ func (l *Limiter) Allow(ip string) bool {
 	return false
 }
 
+func (l *Limiter) evictOldestLocked() {
+	if back := l.lru.Back(); back != nil {
+		state := back.Value.(*clientState)
+		l.lru.Remove(back)
+		delete(l.clients, state.ip)
+	}
+}
+
 func (l *Limiter) pruneLocked(now time.Time) {
-	for ip, c := range l.clients {
-		if now.Sub(c.lastRefill) > defaultIdleTTL {
-			delete(l.clients, ip)
+	for back := l.lru.Back(); back != nil; {
+		prev := back.Prev()
+		state := back.Value.(*clientState)
+		if now.Sub(state.lastRefill) > defaultIdleTTL {
+			l.lru.Remove(back)
+			delete(l.clients, state.ip)
+			back = prev
+		} else {
+			// List is ordered by recency; remaining entries are newer.
+			break
 		}
 	}
 }
