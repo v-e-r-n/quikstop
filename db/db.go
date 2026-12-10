@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pressly/goose/v3"
@@ -78,6 +79,11 @@ func Connect(connStr string) (*DB, error) {
 
 	// SQLite-specific optimizations
 	if driver == "sqlite" {
+		// Pin SQLite to a single connection so connection-scoped PRAGMAs (foreign_keys,
+		// busy_timeout) apply consistently to every query and concurrent writers serialize cleanly.
+		dbConn.SetMaxOpenConns(1)
+		dbConn.SetMaxIdleConns(1)
+
 		// Enable Write-Ahead Logging (WAL) for high concurrency
 		if _, err := dbConn.Exec("PRAGMA journal_mode=WAL;"); err != nil {
 			dbConn.Close()
@@ -88,6 +94,11 @@ func Connect(connStr string) (*DB, error) {
 			dbConn.Close()
 			return nil, fmt.Errorf("failed to configure SQLite foreign_keys: %w", err)
 		}
+		// Wait up to 5s on lock contention instead of failing immediately with SQLITE_BUSY
+		if _, err := dbConn.Exec("PRAGMA busy_timeout = 5000;"); err != nil {
+			dbConn.Close()
+			return nil, fmt.Errorf("failed to configure SQLite busy_timeout: %w", err)
+		}
 	}
 
 	return &DB{
@@ -97,8 +108,13 @@ func Connect(connStr string) (*DB, error) {
 	}, nil
 }
 
+var migrateMu sync.Mutex
+
 // Migrate runs database migrations using the provided embedded file system and target folder.
 func (d *DB) Migrate(embedFS fs.FS, dir string) error {
+	migrateMu.Lock()
+	defer migrateMu.Unlock()
+
 	dialectName := "sqlite3"
 	if d.dialect == DialectPostgres {
 		dialectName = "postgres"
