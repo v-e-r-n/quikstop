@@ -3,7 +3,9 @@ package mcfeely
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
+	"time"
 )
 
 func TestSmtpMcFeely_RejectsHeaderInjection(t *testing.T) {
@@ -30,5 +32,39 @@ func TestSmtpMcFeely_RejectsHeaderInjection(t *testing.T) {
 				t.Fatalf("expected ErrInvalidHeaderValue, got %v", err)
 			}
 		})
+	}
+}
+
+func TestSmtpMcFeely_RespectsContextTimeout(t *testing.T) {
+	// Start a TCP listener that accepts connections and never sends an SMTP banner.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err == nil {
+			defer conn.Close()
+			time.Sleep(2 * time.Second)
+		}
+	}()
+
+	host, port, _ := net.SplitHostPort(ln.Addr().String())
+	client := NewSmtpMcFeely(host, port, "", "", "no-reply@vern.ai")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	err = client.Send(ctx, "user@example.com", "Test", "Body")
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected timeout error from stalled SMTP server, got nil")
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("expected Send to abort promptly on context timeout, took %v", elapsed)
 	}
 }
