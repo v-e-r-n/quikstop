@@ -1,10 +1,14 @@
 package limiter
 
 import (
+	"bufio"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"strings"
+	"time"
 )
 
 // defaultTrustedProxies matches private and loopback networks (Rails ActionDispatch::RemoteIp pattern).
@@ -113,4 +117,37 @@ func isTrustedProxy(addr netip.Addr, trusted []netip.Prefix) bool {
 		}
 	}
 	return false
+}
+
+const maxTrustedProxyListBytes = 1 << 20 // 1 MiB
+
+var trustedProxyHTTPClient = &http.Client{
+	Timeout: 10 * time.Second,
+}
+
+func fetchTrustedProxies(url string) ([]netip.Prefix, error) {
+	resp, err := trustedProxyHTTPClient.Get(url)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
+
+	var lines []string
+	scanner := bufio.NewScanner(io.LimitReader(resp.Body, maxTrustedProxyListBytes))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return parseTrustedProxies(lines), nil
 }

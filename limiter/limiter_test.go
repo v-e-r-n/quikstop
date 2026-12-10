@@ -264,4 +264,55 @@ func TestGetClientIP_TrustedProxiesAndHeaders(t *testing.T) {
 			t.Fatalf("expected 127.0.0.1 when trusted proxies empty, got %s", limitedIP)
 		}
 	})
+
+	t.Run("WithTrustedProxiesFrom loads and merges IPv4 and IPv6 CIDR lists", func(t *testing.T) {
+		v4Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("# Cloudflare IPv4 sample\n173.245.48.0/20\n\n103.21.244.0/22\n"))
+		}))
+		defer v4Srv.Close()
+
+		v6Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("2400:cb00::/32\n2606:4700::/32\n"))
+		}))
+		defer v6Srv.Close()
+
+		var seen []string
+		lim := limiter.New(0.01, 1,
+			limiter.WithTrustedProxiesFrom(v4Srv.URL),
+			limiter.WithTrustedProxiesFrom(v6Srv.URL),
+			limiter.WithHeader("CF-Connecting-IP"),
+			limiter.WithOnLimit(func(ip string, r *http.Request) {
+				seen = append(seen, ip)
+			}),
+		)
+		defer lim.Close()
+		mw := limiter.Handler(lim)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		// 1. Request from fetched IPv4 CIDR -> trusts CF-Connecting-IP
+		reqV4 := httptest.NewRequest("GET", "/", nil)
+		reqV4.RemoteAddr = "173.245.48.10:443"
+		reqV4.Header.Set("CF-Connecting-IP", "198.51.100.11")
+		mw.ServeHTTP(httptest.NewRecorder(), reqV4)
+		mw.ServeHTTP(httptest.NewRecorder(), reqV4)
+
+		// 2. Request from fetched IPv6 CIDR -> trusts CF-Connecting-IP
+		reqV6 := httptest.NewRequest("GET", "/", nil)
+		reqV6.RemoteAddr = "[2606:4700::1]:443"
+		reqV6.Header.Set("CF-Connecting-IP", "198.51.100.22")
+		mw.ServeHTTP(httptest.NewRecorder(), reqV6)
+		mw.ServeHTTP(httptest.NewRecorder(), reqV6)
+
+		// 3. Request from unlisted public IP -> ignores CF-Connecting-IP
+		reqOther := httptest.NewRequest("GET", "/", nil)
+		reqOther.RemoteAddr = "198.51.100.99:443"
+		reqOther.Header.Set("CF-Connecting-IP", "203.0.113.50")
+		mw.ServeHTTP(httptest.NewRecorder(), reqOther)
+		mw.ServeHTTP(httptest.NewRecorder(), reqOther)
+
+		if len(seen) != 3 || seen[0] != "198.51.100.11" || seen[1] != "198.51.100.22" || seen[2] != "198.51.100.99" {
+			t.Fatalf("unexpected onLimit IPs: %v", seen)
+		}
+	})
 }

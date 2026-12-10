@@ -2,6 +2,7 @@ package limiter
 
 import (
 	"container/list"
+	"log"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -79,6 +80,22 @@ func WithIPExtractor(fn func(*http.Request) string) Option {
 func WithTrustedProxies(cidrs ...string) Option {
 	return func(l *Limiter) {
 		l.trustedProxies = parseTrustedProxies(cidrs)
+	}
+}
+
+// WithTrustedProxiesFrom fetches a newline-delimited list of CIDRs or IP addresses
+// from url (for example, "https://www.cloudflare.com/ips-v4") and appends them to
+// the limiter's trusted proxy set. Blank lines and '#' comments are ignored.
+// May be called multiple times (e.g. for IPv4 and IPv6 lists). Call WithTrustedProxies()
+// beforehand if you want to clear the default private/loopback proxy CIDRs first.
+func WithTrustedProxiesFrom(url string) Option {
+	return func(l *Limiter) {
+		prefixes, err := fetchTrustedProxies(url)
+		if err != nil {
+			log.Printf("quikstop/limiter: failed to load trusted proxies from %s: %v", url, err)
+			return
+		}
+		l.trustedProxies = append(l.trustedProxies[:len(l.trustedProxies):len(l.trustedProxies)], prefixes...)
 	}
 }
 
