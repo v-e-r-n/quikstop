@@ -18,12 +18,22 @@ const (
 	UserIDContextKey ContextKey = "user_id"
 	// ScopeIDContextKey is the context key under which an optional scope/org/squad ID is stored.
 	ScopeIDContextKey ContextKey = "scope_id"
+	// MinSecretLength is the minimum required HMAC-SHA256 signing secret length in bytes.
+	MinSecretLength = 32
 )
 
 var (
 	ErrInvalidToken = errors.New("invalid or expired token")
 	ErrMissingToken = errors.New("missing authorization token")
+	ErrWeakSecret   = errors.New("jwt secret must be at least 32 bytes")
 )
+
+func validateSecret(secret []byte) error {
+	if len(secret) < MinSecretLength {
+		return ErrWeakSecret
+	}
+	return nil
+}
 
 // Claims represents the standard JWT claims model.
 type Claims struct {
@@ -35,8 +45,15 @@ type Claims struct {
 
 // Generate issues a signed HS256 JWT access token for the given user ID.
 func Generate(userID string, secret []byte, ttl time.Duration, scopeID ...string) (string, error) {
+	if err := validateSecret(secret); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(userID) == "" {
+		return "", errors.New("user id is required")
+	}
 	claims := Claims{
-		UserID: userID,
+		UserID:    userID,
+		TokenType: "access",
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   userID,
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(ttl)),
@@ -53,6 +70,12 @@ func Generate(userID string, secret []byte, ttl time.Duration, scopeID ...string
 
 // GenerateRefreshToken issues a signed HS256 JWT refresh token.
 func GenerateRefreshToken(userID string, secret []byte, ttl time.Duration) (string, time.Time, error) {
+	if err := validateSecret(secret); err != nil {
+		return "", time.Time{}, err
+	}
+	if strings.TrimSpace(userID) == "" {
+		return "", time.Time{}, errors.New("user id is required")
+	}
 	expiresAt := time.Now().Add(ttl)
 	claims := Claims{
 		UserID:    userID,
@@ -68,35 +91,48 @@ func GenerateRefreshToken(userID string, secret []byte, ttl time.Duration) (stri
 	return signed, expiresAt, err
 }
 
-// Verify parses and verifies a JWT token string against the given HMAC secret.
-func Verify(tokenStr string, secret []byte) (*Claims, error) {
+func verifyRaw(tokenStr string, secret []byte) (*Claims, error) {
+	if err := validateSecret(secret); err != nil {
+		return nil, err
+	}
 	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 		}
 		return secret, nil
-	})
+	}, jwt.WithExpirationRequired())
 	if err != nil {
 		return nil, ErrInvalidToken
 	}
 
-	if claims, ok := token.Claims.(*Claims); ok && token.Valid {
-		return claims, nil
+	claims, ok := token.Claims.(*Claims)
+	if !ok || !token.Valid || strings.TrimSpace(claims.UserID) == "" || claims.ExpiresAt == nil {
+		return nil, ErrInvalidToken
 	}
-	return nil, ErrInvalidToken
+	return claims, nil
+}
+
+// Verify parses and verifies a JWT access token string against the given HMAC secret.
+// Refresh tokens and tokens missing required claims (sub, exp, type="access") are rejected.
+func Verify(tokenStr string, secret []byte) (*Claims, error) {
+	claims, err := verifyRaw(tokenStr, secret)
+	if err != nil {
+		return nil, ErrInvalidToken
+	}
+	if claims.TokenType != "access" {
+		return nil, ErrInvalidToken
+	}
+	return claims, nil
 }
 
 // VerifyRefreshToken validates that the token is valid, unexpired, and has type "refresh".
 func VerifyRefreshToken(tokenStr string, secret []byte) (string, error) {
-	claims, err := Verify(tokenStr, secret)
+	claims, err := verifyRaw(tokenStr, secret)
 	if err != nil {
 		return "", errors.New("invalid refresh token")
 	}
 	if claims.TokenType != "refresh" {
 		return "", errors.New("not a refresh token")
-	}
-	if claims.UserID == "" {
-		return "", errors.New("invalid refresh token: missing user id")
 	}
 	return claims.UserID, nil
 }
@@ -124,6 +160,14 @@ func WithScopeQueryParams(params ...string) MiddlewareOption {
 	}
 }
 
+// WithQueryToken enables extracting JWT tokens from the ?token= URL query parameter
+// (for SSE EventSource / WebSocket endpoints that cannot set Authorization headers).
+func WithQueryToken() MiddlewareOption {
+	return func(c *middlewareConfig) {
+		c.queryToken = true
+	}
+}
+
 // WithoutQueryToken disables extracting JWT tokens from ?token= URL query parameter.
 func WithoutQueryToken() MiddlewareOption {
 	return func(c *middlewareConfig) {
@@ -132,12 +176,11 @@ func WithoutQueryToken() MiddlewareOption {
 }
 
 // Middleware returns an HTTP authentication middleware validating HS256 JWT tokens.
+// By default, tokens are read only from Authorization: Bearer headers (use WithQueryToken
+// to opt in to ?token=), and ScopeID is populated strictly from signed JWT claims (use
+// WithScopeHeaders / WithScopeQueryParams to opt in to request-supplied scope fallbacks).
 func Middleware(secret []byte, opts ...MiddlewareOption) func(http.Handler) http.Handler {
-	cfg := middlewareConfig{
-		scopeHeaders: []string{"X-Organization-Id", "X-Squad-Id"},
-		scopeParams:  []string{"org_id", "squad_id"},
-		queryToken:   true,
-	}
+	cfg := middlewareConfig{}
 	for _, opt := range opts {
 		opt(&cfg)
 	}

@@ -2,8 +2,12 @@ package httputil
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 )
+
+// MaxJSONBodyBytes is the default maximum request body size read by DecodeJSON (1 MiB).
+const MaxJSONBodyBytes = 1 << 20
 
 // ErrorPayload represents a standardized JSON error response.
 type ErrorPayload struct {
@@ -30,7 +34,7 @@ func Error(w http.ResponseWriter, status int, code string, message ...string) er
 	return JSON(w, status, payload)
 }
 
-// DecodeJSON decodes the JSON request body into the target struct.
+// DecodeJSON decodes the JSON request body into the target struct, bounded to MaxJSONBodyBytes.
 func DecodeJSON(r *http.Request, target any) error {
-	return json.NewDecoder(r.Body).Decode(target)
+	return json.NewDecoder(io.LimitReader(r.Body, MaxJSONBodyBytes)).Decode(target)
 }

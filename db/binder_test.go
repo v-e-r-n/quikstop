@@ -41,6 +41,30 @@ func TestRebind(t *testing.T) {
 			query:    "SELECT * FROM users WHERE name = 'escaped \\' quote?' AND id = ?",
 			expected: "SELECT * FROM users WHERE name = 'escaped \\' quote?' AND id = $1",
 		},
+		{
+			name:     "Postgres ignore line comments and block comments",
+			dialect:  DialectPostgres,
+			query:    "SELECT * FROM users -- why?\nWHERE /* nested /* ? */ ? */ id = ? AND email = ?",
+			expected: "SELECT * FROM users -- why?\nWHERE /* nested /* ? */ ? */ id = $1 AND email = $2",
+		},
+		{
+			name:     "Postgres ignore dollar-quoted strings",
+			dialect:  DialectPostgres,
+			query:    "SELECT $$what?$$, $tag$who?$tag$ FROM users WHERE id = ?",
+			expected: "SELECT $$what?$$, $tag$who?$tag$ FROM users WHERE id = $1",
+		},
+		{
+			name:     "Postgres preserve doubled single-quote and escaped JSONB ??",
+			dialect:  DialectPostgres,
+			query:    "SELECT * FROM docs WHERE title = 'it''s?' AND meta ?? ? AND id = ?",
+			expected: "SELECT * FROM docs WHERE title = 'it''s?' AND meta ? $1 AND id = $2",
+		},
+		{
+			name:     "Postgres backslash outside quotes does not eat placeholder",
+			dialect:  DialectPostgres,
+			query:    `SELECT 'foo\\' FROM t WHERE id = ?`,
+			expected: `SELECT 'foo\\' FROM t WHERE id = $1`,
+		},
 	}
 
 	for _, tt := range tests {

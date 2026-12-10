@@ -59,13 +59,36 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 		opt(&cfg)
 	}
 
-	origins := join(cfg.AllowedOrigins, ", ")
+	allowAll := false
+	allowedSet := make(map[string]struct{}, len(cfg.AllowedOrigins))
+	for _, o := range cfg.AllowedOrigins {
+		if o == "*" {
+			allowAll = true
+			break
+		}
+		if o != "" {
+			allowedSet[o] = struct{}{}
+		}
+	}
+
 	methods := join(cfg.AllowedMethods, ", ")
 	headers := join(cfg.AllowedHeaders, ", ")
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Access-Control-Allow-Origin", origins)
+			if allowAll {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+			} else {
+				reqOrigin := r.Header.Get("Origin")
+				if reqOrigin != "" {
+					if _, ok := allowedSet[reqOrigin]; ok {
+						w.Header().Set("Access-Control-Allow-Origin", reqOrigin)
+						w.Header().Add("Vary", "Origin")
+					}
+				} else if len(cfg.AllowedOrigins) == 1 {
+					w.Header().Set("Access-Control-Allow-Origin", cfg.AllowedOrigins[0])
+				}
+			}
 			w.Header().Set("Access-Control-Allow-Methods", methods)
 			w.Header().Set("Access-Control-Allow-Headers", headers)
 

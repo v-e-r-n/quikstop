@@ -85,6 +85,7 @@ var (
 	AuthMiddleware          = jwt.Middleware
 	WithScopeHeaders        = jwt.WithScopeHeaders
 	WithScopeQueryParams    = jwt.WithScopeQueryParams
+	WithQueryToken          = jwt.WithQueryToken
 	WithoutQueryToken       = jwt.WithoutQueryToken
 	UserIDFromContext       = jwt.UserIDFromContext
 	ScopeIDFromContext      = jwt.ScopeIDFromContext
@@ -96,6 +97,12 @@ var (
 
 type Limiter = limiter.Limiter
 type LimiterOption = limiter.Option
+type LimiterOverflowPolicy = limiter.OverflowPolicy
+
+const (
+	LimiterOverflowReject   = limiter.OverflowReject
+	LimiterOverflowEvictLRU = limiter.OverflowEvictLRU
+)
 
 var (
 	NewLimiter          = limiter.New
@@ -103,6 +110,13 @@ var (
 	GetClientIP         = limiter.GetClientIP
 	WithOnLimit         = limiter.WithOnLimit
 	WithCleanupInterval = limiter.WithCleanupInterval
+	WithMaxClients      = limiter.WithMaxClients
+	WithOverflowPolicy  = limiter.WithOverflowPolicy
+	WithIPExtractor     = limiter.WithIPExtractor
+	WithTrustedProxies     = limiter.WithTrustedProxies
+	WithoutTrustedProxies  = limiter.WithoutTrustedProxies
+	WithTrustedProxiesFrom = limiter.WithTrustedProxiesFrom
+	WithHeader             = limiter.WithHeader
 )
 
 // -----------------------------------------------------------------------------
@@ -148,9 +162,12 @@ var (
 	ErrInvalidOTPCode     = otp.ErrInvalidCode
 	ErrOTPNotFound        = otp.ErrNotFound
 	ErrOTPExpired         = otp.ErrExpired
+	ErrOTPCooldownActive  = otp.ErrCooldownActive
+	ErrOTPStoreFull       = otp.ErrStoreFull
 
-	NewOTP               = otp.New
-	NewMemoryOTPStore    = otp.NewMemoryStore
+	NewOTP                 = otp.New
+	NewMemoryOTPStore      = otp.NewMemoryStore
+	NewBoundedMemoryOTPStore = otp.NewBoundedMemoryStore
 	NewConsoleDeliverer  = otp.NewConsoleDeliverer
 	NewOTPHandler        = otp.NewHandler
 	SecureNumericGenerator = otp.SecureNumericGenerator

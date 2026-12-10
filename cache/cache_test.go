@@ -138,8 +138,11 @@ func TestMemoryCache_ActiveSweeper(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 
 	// Key should have been deleted by background sweeper
-	if _, ok := c.store.Load("auto_sweep"); ok {
-		t.Fatalf("expected key to be swept from internal sync.Map")
+	c.mu.Lock()
+	_, ok := c.entries["auto_sweep"]
+	c.mu.Unlock()
+	if ok {
+		t.Fatalf("expected key to be swept from internal map")
 	}
 }
 
@@ -161,5 +164,33 @@ func TestMemoryCache_InvalidDest(t *testing.T) {
 	err = c.Get(ctx, "key", nil)
 	if err != nil {
 		t.Fatalf("expected nil error for nil dest existence check, got %v", err)
+	}
+}
+
+func TestMemoryCache_MaxEntriesLRUEviction(t *testing.T) {
+	ctx := context.Background()
+	c := NewMemory(MemoryOptions{MaxEntries: 2})
+	defer c.Close()
+
+	_ = c.Set(ctx, "a", "1", time.Minute)
+	_ = c.Set(ctx, "b", "2", time.Minute)
+
+	// Touch "a" so "b" becomes LRU
+	var v string
+	if err := c.Get(ctx, "a", &v); err != nil || v != "1" {
+		t.Fatalf("expected a=1, got %q (%v)", v, err)
+	}
+
+	// Inserting "c" should evict "b"
+	_ = c.Set(ctx, "c", "3", time.Minute)
+
+	if err := c.Get(ctx, "b", &v); err != ErrNotFound {
+		t.Fatalf("expected b to be evicted, got %q (%v)", v, err)
+	}
+	if err := c.Get(ctx, "a", &v); err != nil || v != "1" {
+		t.Fatalf("expected a to remain cached, got %q (%v)", v, err)
+	}
+	if err := c.Get(ctx, "c", &v); err != nil || v != "3" {
+		t.Fatalf("expected c to be cached, got %q (%v)", v, err)
 	}
 }

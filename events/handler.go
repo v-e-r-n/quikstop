@@ -15,10 +15,24 @@ type SSEConfig struct {
 
 // NewSSEHandler returns an http.HandlerFunc that handles SSE connections.
 func NewSSEHandler(sm *StreamManager, cfg SSEConfig) http.HandlerFunc {
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = 30 * time.Second
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
+		if cfg.ContextExtractor == nil {
+			http.Error(w, "sse authentication extractor not configured", http.StatusInternalServerError)
+			return
+		}
 		session, err := cfg.ContextExtractor(r)
 		if err != nil || session.ClientID == "" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		// Verify streaming support before registering connection or setting SSE headers
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 			return
 		}
 
@@ -31,15 +45,10 @@ func NewSSEHandler(sm *StreamManager, cfg SSEConfig) http.HandlerFunc {
 		conn := sm.Connect(session)
 		defer sm.Disconnect(conn.ID)
 
-		// Get HTTP flusher to stream data immediately
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		// Send initial open event
+		if _, err := fmt.Fprintf(w, "event: open\ndata: {\"status\":\"connected\",\"conn_id\":\"%s\"}\n\n", conn.ID); err != nil {
 			return
 		}
-
-		// Send initial open event
-		fmt.Fprintf(w, "event: open\ndata: {\"status\":\"connected\",\"conn_id\":\"%s\"}\n\n", conn.ID)
 		flusher.Flush()
 
 		heartbeatTicker := time.NewTicker(cfg.HeartbeatInterval)
@@ -50,13 +59,17 @@ func NewSSEHandler(sm *StreamManager, cfg SSEConfig) http.HandlerFunc {
 			case <-r.Context().Done():
 				return
 			case <-heartbeatTicker.C:
-				fmt.Fprint(w, ": ping\n\n")
+				if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+					return
+				}
 				flusher.Flush()
 			case data, ok := <-conn.Channel:
 				if !ok {
 					return
 				}
-				fmt.Fprintf(w, "data: %s\n\n", data)
+				if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+					return
+				}
 				flusher.Flush()
 			}
 		}

@@ -6,7 +6,7 @@ import "net/http"
 func Handler(l *Limiter) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ip := GetClientIP(r)
+			ip := l.extractIP(r)
 			if !l.Allow(ip) {
 				if l.onLimit != nil {
 					l.onLimit(ip, r)

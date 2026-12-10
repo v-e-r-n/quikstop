@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -111,6 +113,16 @@ func TestKeeperMaxRetries(t *testing.T) {
 	if ok || !errors.Is(err, otp.ErrMaxRetriesExceeded) {
 		t.Errorf("Expected ErrMaxRetriesExceeded, got: %v", err)
 	}
+
+	// Correct code on the final (3rd) allowed attempt must succeed
+	_ = keeper.Knock(ctx, recipient)
+	code := deliverer.lastCode
+	_, _ = keeper.Verify(ctx, recipient, "wrong1")
+	_, _ = keeper.Verify(ctx, recipient, "wrong2")
+	ok, err = keeper.Verify(ctx, recipient, code)
+	if !ok || err != nil {
+		t.Errorf("Expected success on final allowed attempt, got ok=%t err=%v", ok, err)
+	}
 }
 
 func TestHTTPHandler(t *testing.T) {
@@ -168,5 +180,74 @@ func TestHTTPHandler(t *testing.T) {
 	json.NewDecoder(w2.Body).Decode(&errResp)
 	if errResp["error"] != "invalid_code" {
 		t.Errorf("Expected 'invalid_code' error response payload, got: %s", errResp["error"])
+	}
+}
+
+func TestKeeper_ConcurrentVerify_SingleUse(t *testing.T) {
+	store := otp.NewMemoryStore()
+	deliverer := &mockDeliverer{}
+	keeper := otp.New(store, deliverer, otp.Config{
+		CodeLength: 6,
+		TTL:        5 * time.Minute,
+		MaxRetries: 3,
+	})
+
+	ctx := context.Background()
+	recipient := "race@example.com"
+	if err := keeper.Knock(ctx, recipient); err != nil {
+		t.Fatalf("Knock: %v", err)
+	}
+	code := deliverer.lastCode
+
+	var successes atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if ok, err := keeper.Verify(ctx, recipient, code); ok && err == nil {
+				successes.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if got := successes.Load(); got != 1 {
+		t.Fatalf("expected single-use OTP to succeed exactly once under concurrency, got %d", got)
+	}
+}
+
+func TestKeeper_CooldownAndBoundedStore(t *testing.T) {
+	store := otp.NewBoundedMemoryStore(2)
+	deliverer := &mockDeliverer{}
+	keeper := otp.New(store, deliverer, otp.Config{
+		CodeLength: 6,
+		TTL:        5 * time.Minute,
+		MaxRetries: 3,
+		Cooldown:   50 * time.Millisecond,
+	})
+
+	ctx := context.Background()
+
+	// 1. First Knock succeeds, immediate second Knock for same recipient hits cooldown
+	if err := keeper.Knock(ctx, "a@example.com"); err != nil {
+		t.Fatalf("first Knock failed: %v", err)
+	}
+	if err := keeper.Knock(ctx, "a@example.com"); !errors.Is(err, otp.ErrCooldownActive) {
+		t.Fatalf("expected ErrCooldownActive on rapid re-Knock, got %v", err)
+	}
+
+	// 2. After cooldown expires, Knock succeeds again
+	time.Sleep(60 * time.Millisecond)
+	if err := keeper.Knock(ctx, "a@example.com"); err != nil {
+		t.Fatalf("Knock after cooldown failed: %v", err)
+	}
+
+	// 3. Store capacity (max=2): 2nd distinct recipient succeeds, 3rd returns ErrStoreFull
+	if err := keeper.Knock(ctx, "b@example.com"); err != nil {
+		t.Fatalf("second recipient Knock failed: %v", err)
+	}
+	if err := keeper.Knock(ctx, "c@example.com"); !errors.Is(err, otp.ErrStoreFull) {
+		t.Fatalf("expected ErrStoreFull when store cap reached, got %v", err)
 	}
 }

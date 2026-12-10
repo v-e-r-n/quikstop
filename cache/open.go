@@ -26,7 +26,13 @@ func OpenUniversal(dsn string) (Cache, error) {
 		return NewMemcached(MemcachedOptions{Servers: servers})
 	}
 
-	return nil, fmt.Errorf("cache: unsupported scheme in DSN %q", dsn)
+	scheme := dsn
+	if idx := strings.Index(dsn, "://"); idx != -1 {
+		scheme = dsn[:idx]
+	} else {
+		scheme = "<missing-scheme>"
+	}
+	return nil, fmt.Errorf("cache: unsupported scheme %q", scheme)
 }
 
 // Open opens a cache from DSN and returns a type-safe generic TypedCache[T].

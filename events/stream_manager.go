@@ -6,17 +6,42 @@ import (
 	"github.com/google/uuid"
 )
 
+const defaultMaxConnsPerClient = 16
+
+// StreamManagerOption configures a StreamManager.
+type StreamManagerOption func(*StreamManager)
+
+// WithMaxConnsPerClient sets the maximum concurrent SSE connections allowed per client ID.
+// When exceeded, the oldest connection for that client is closed and evicted.
+// Defaults to 16.
+func WithMaxConnsPerClient(max int) StreamManagerOption {
+	return func(sm *StreamManager) {
+		if max > 0 {
+			sm.maxConnsPerClient = max
+		}
+	}
+}
+
 // StreamManager manages client connections and broadcasting.
 type StreamManager struct {
 	mu                sync.RWMutex
 	clientConnections map[string]map[string]*Connection // clientID -> connID -> Connection
+	connIndex         map[string]string                 // connID -> clientID (O(1) Disconnect)
+	nextSeq           uint64
+	maxConnsPerClient int
 }
 
 // NewStreamManager creates a new StreamManager.
-func NewStreamManager() *StreamManager {
-	return &StreamManager{
+func NewStreamManager(opts ...StreamManagerOption) *StreamManager {
+	sm := &StreamManager{
 		clientConnections: make(map[string]map[string]*Connection),
+		connIndex:         make(map[string]string),
+		maxConnsPerClient: defaultMaxConnsPerClient,
 	}
+	for _, opt := range opts {
+		opt(sm)
+	}
+	return sm
 }
 
 // Connect registers a new client session connection.
@@ -24,10 +49,12 @@ func (sm *StreamManager) Connect(session ClientSession) *Connection {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
+	sm.nextSeq++
 	conn := &Connection{
 		ID:      uuid.New().String(),
 		Session: session,
 		Channel: make(chan []byte, 64),
+		seq:     sm.nextSeq,
 	}
 
 	conns, ok := sm.clientConnections[session.ClientID]
@@ -35,24 +62,46 @@ func (sm *StreamManager) Connect(session ClientSession) *Connection {
 		conns = make(map[string]*Connection)
 		sm.clientConnections[session.ClientID] = conns
 	}
+
+	// Enforce per-client connection cap by closing and evicting the oldest connection.
+	if sm.maxConnsPerClient > 0 && len(conns) >= sm.maxConnsPerClient {
+		var oldest *Connection
+		for _, c := range conns {
+			if oldest == nil || c.seq < oldest.seq {
+				oldest = c
+			}
+		}
+		if oldest != nil {
+			sm.closeConn(oldest)
+			delete(conns, oldest.ID)
+			delete(sm.connIndex, oldest.ID)
+		}
+	}
+
 	conns[conn.ID] = conn
+	sm.connIndex[conn.ID] = session.ClientID
 
 	return conn
 }
 
-// Disconnect removes a specific connection by its ID.
+// Disconnect removes a specific connection by its ID in O(1) time.
 func (sm *StreamManager) Disconnect(connID string) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
-	for clientID, conns := range sm.clientConnections {
+	clientID, ok := sm.connIndex[connID]
+	if !ok {
+		return
+	}
+	delete(sm.connIndex, connID)
+
+	if conns, ok := sm.clientConnections[clientID]; ok {
 		if conn, ok := conns[connID]; ok {
 			sm.closeConn(conn)
 			delete(conns, connID)
-			if len(conns) == 0 {
-				delete(sm.clientConnections, clientID)
-			}
-			return
+		}
+		if len(conns) == 0 {
+			delete(sm.clientConnections, clientID)
 		}
 	}
 }
@@ -63,8 +112,9 @@ func (sm *StreamManager) DisconnectAllForClient(clientID string) {
 	defer sm.mu.Unlock()
 
 	if conns, ok := sm.clientConnections[clientID]; ok {
-		for _, conn := range conns {
+		for connID, conn := range conns {
 			sm.closeConn(conn)
+			delete(sm.connIndex, connID)
 		}
 		delete(sm.clientConnections, clientID)
 	}
@@ -92,13 +142,15 @@ func (sm *StreamManager) BroadcastToClient(clientID string, data []byte) {
 }
 
 // sendToConn attempts to send data to a connection's channel in a non-blocking way.
+// Holding conn.mu.RLock across the non-blocking select prevents a send-on-closed-channel
+// panic when closeConn concurrently acquires conn.mu.Lock to close conn.Channel.
 func (sm *StreamManager) sendToConn(conn *Connection, data []byte) {
 	conn.mu.RLock()
+	defer conn.mu.RUnlock()
+
 	if conn.closed {
-		conn.mu.RUnlock()
 		return
 	}
-	conn.mu.RUnlock()
 
 	select {
 	case conn.Channel <- data:

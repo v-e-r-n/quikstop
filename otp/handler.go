@@ -46,6 +46,7 @@ func (h *Handler) Knock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req KnockRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		h.writeError(w, "invalid request body", http.StatusBadRequest)
@@ -66,7 +67,11 @@ func (h *Handler) Knock(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.keeper.Knock(r.Context(), recipient); err != nil {
-		h.writeError(w, err.Error(), http.StatusInternalServerError)
+		if errors.Is(err, ErrCooldownActive) {
+			h.writeError(w, "cooldown_active", http.StatusTooManyRequests)
+			return
+		}
+		h.writeError(w, "failed to dispatch verification code", http.StatusInternalServerError)
 		return
 	}
 
@@ -82,6 +87,7 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var req VerifyRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		h.writeError(w, "invalid request body", http.StatusBadRequest)
@@ -119,7 +125,7 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 			h.writeError(w, "not_found", http.StatusNotFound)
 			return
 		}
-		h.writeError(w, err.Error(), http.StatusInternalServerError)
+		h.writeError(w, "verification error", http.StatusInternalServerError)
 		return
 	}
 
@@ -129,7 +135,13 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Code was verified successfully! Trigger the callback.
-	h.onSuccess(w, r, recipient)
+	if h.onSuccess != nil {
+		h.onSuccess(w, r, recipient)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "verified"})
 }
 
 func (h *Handler) writeError(w http.ResponseWriter, message string, code int) {
