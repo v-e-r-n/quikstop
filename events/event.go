@@ -56,6 +56,7 @@ type Connection struct {
 	ID      string
 	Session ClientSession
 	Channel chan []byte
+	seq     uint64
 	closed  bool
 	mu      sync.RWMutex
 }

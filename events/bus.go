@@ -58,15 +58,21 @@ func (eb *EventBus) Unsubscribe(ch chan Event) {
 // Publish distributes an event to all active subscribers in a non-blocking way.
 func (eb *EventBus) Publish(ev Event) {
 	eb.mu.RLock()
-	defer eb.mu.RUnlock()
+	onDrop := eb.onDrop
+	dropped := 0
 
 	for ch := range eb.subscribers {
 		select {
 		case ch <- ev:
 		default:
-			if eb.onDrop != nil {
-				eb.onDrop(ev)
-			}
+			dropped++
+		}
+	}
+	eb.mu.RUnlock()
+
+	if onDrop != nil {
+		for i := 0; i < dropped; i++ {
+			onDrop(ev)
 		}
 	}
 }
