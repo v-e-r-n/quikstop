@@ -15,7 +15,14 @@ type SSEConfig struct {
 
 // NewSSEHandler returns an http.HandlerFunc that handles SSE connections.
 func NewSSEHandler(sm *StreamManager, cfg SSEConfig) http.HandlerFunc {
+	if cfg.HeartbeatInterval <= 0 {
+		cfg.HeartbeatInterval = 30 * time.Second
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
+		if cfg.ContextExtractor == nil {
+			http.Error(w, "sse authentication extractor not configured", http.StatusInternalServerError)
+			return
+		}
 		session, err := cfg.ContextExtractor(r)
 		if err != nil || session.ClientID == "" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)

@@ -41,7 +41,12 @@ func (d *Dispatcher) Start(ctx context.Context) {
 			select {
 			case <-d.stopCh:
 				return
-			case ev := <-d.subCh:
+			case <-ctx.Done():
+				return
+			case ev, ok := <-d.subCh:
+				if !ok {
+					return
+				}
 				// 1. Resolve targeted clients
 				clientIDs, err := d.resolver.ResolveClientIDs(ctx, ev)
 				if err != nil {

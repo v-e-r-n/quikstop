@@ -85,6 +85,11 @@ func (c *MemoryCache) Set(ctx context.Context, key string, val any, ttl time.Dur
 		return ErrClosed
 	}
 
+	if ttl < 0 {
+		c.store.Delete(key)
+		return nil
+	}
+
 	var expiresAt time.Time
 	if ttl > 0 {
 		expiresAt = time.Now().Add(ttl)

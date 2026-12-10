@@ -67,10 +67,26 @@ func (m *MemcachedCache) Set(ctx context.Context, key string, val any, ttl time.
 		}
 	}
 
+	if ttl < 0 {
+		return m.Delete(ctx, key)
+	}
+
+	var expiration int32
+	if ttl > 0 {
+		const maxRelativeTTL = 30 * 24 * time.Hour
+		if ttl > maxRelativeTTL {
+			expiration = int32(time.Now().Add(ttl).Unix())
+		} else if ttl < time.Second {
+			expiration = 1
+		} else {
+			expiration = int32(ttl.Seconds())
+		}
+	}
+
 	item := &memcache.Item{
 		Key:        key,
 		Value:      data,
-		Expiration: int32(ttl.Seconds()),
+		Expiration: expiration,
 	}
 
 	return m.client.Set(item)
