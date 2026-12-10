@@ -162,9 +162,12 @@ var (
 	ErrInvalidOTPCode     = otp.ErrInvalidCode
 	ErrOTPNotFound        = otp.ErrNotFound
 	ErrOTPExpired         = otp.ErrExpired
+	ErrOTPCooldownActive  = otp.ErrCooldownActive
+	ErrOTPStoreFull       = otp.ErrStoreFull
 
-	NewOTP               = otp.New
-	NewMemoryOTPStore    = otp.NewMemoryStore
+	NewOTP                 = otp.New
+	NewMemoryOTPStore      = otp.NewMemoryStore
+	NewBoundedMemoryOTPStore = otp.NewBoundedMemoryStore
 	NewConsoleDeliverer  = otp.NewConsoleDeliverer
 	NewOTPHandler        = otp.NewHandler
 	SecureNumericGenerator = otp.SecureNumericGenerator

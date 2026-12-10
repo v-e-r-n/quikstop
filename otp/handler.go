@@ -67,6 +67,10 @@ func (h *Handler) Knock(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.keeper.Knock(r.Context(), recipient); err != nil {
+		if errors.Is(err, ErrCooldownActive) {
+			h.writeError(w, "cooldown_active", http.StatusTooManyRequests)
+			return
+		}
 		h.writeError(w, "failed to dispatch verification code", http.StatusInternalServerError)
 		return
 	}

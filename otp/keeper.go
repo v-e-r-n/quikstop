@@ -13,7 +13,10 @@ import (
 var (
 	ErrMaxRetriesExceeded = errors.New("maximum verification attempts exceeded")
 	ErrInvalidCode        = errors.New("verification code is invalid")
+	ErrCooldownActive     = errors.New("otp request cooldown active")
 )
+
+const defaultKnockCooldown = 30 * time.Second
 
 // CodeGenerator defines a function signature for custom verification code generators.
 type CodeGenerator func(length int) (string, error)
@@ -26,6 +29,9 @@ type Config struct {
 	TTL time.Duration
 	// MaxRetries specifies how many attempts are allowed before code invalidation (default is 3).
 	MaxRetries int
+	// Cooldown specifies the minimum wait between Knock requests for the same recipient
+	// while an active code exists (default is 30 seconds; set negative to disable).
+	Cooldown time.Duration
 	// Generator specifies a custom code generator. If nil, a cryptographically secure numeric generator is used.
 	Generator CodeGenerator
 }
@@ -49,6 +55,9 @@ func New(store Store, deliverer Deliverer, cfg Config) *Keeper {
 	if cfg.MaxRetries == 0 {
 		cfg.MaxRetries = 3
 	}
+	if cfg.Cooldown == 0 {
+		cfg.Cooldown = defaultKnockCooldown
+	}
 	if cfg.Generator == nil {
 		cfg.Generator = SecureNumericGenerator
 	}
@@ -62,20 +71,35 @@ func New(store Store, deliverer Deliverer, cfg Config) *Keeper {
 
 // Knock generates a verification code, saves it to the store, and delivers it.
 func (k *Keeper) Knock(ctx context.Context, recipient string) error {
+	k.mu.Lock()
+	if k.cfg.Cooldown > 0 {
+		if existing, err := k.store.Get(ctx, recipient); err == nil {
+			if !existing.CreatedAt.IsZero() && time.Since(existing.CreatedAt) < k.cfg.Cooldown {
+				k.mu.Unlock()
+				return ErrCooldownActive
+			}
+		}
+	}
+
 	code, err := k.cfg.Generator(k.cfg.CodeLength)
 	if err != nil {
+		k.mu.Unlock()
 		return err
 	}
 
+	now := time.Now()
 	meta := TokenMetadata{
 		Code:      code,
-		ExpiresAt: time.Now().Add(k.cfg.TTL),
+		CreatedAt: now,
+		ExpiresAt: now.Add(k.cfg.TTL),
 		Attempts:  0,
 	}
 
 	if err := k.store.Set(ctx, recipient, meta); err != nil {
+		k.mu.Unlock()
 		return err
 	}
+	k.mu.Unlock()
 
 	return k.deliverer.Deliver(ctx, recipient, code)
 }
