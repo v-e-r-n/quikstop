@@ -111,6 +111,16 @@ func TestKeeperMaxRetries(t *testing.T) {
 	if ok || !errors.Is(err, otp.ErrMaxRetriesExceeded) {
 		t.Errorf("Expected ErrMaxRetriesExceeded, got: %v", err)
 	}
+
+	// Correct code on the final (3rd) allowed attempt must succeed
+	_ = keeper.Knock(ctx, recipient)
+	code := deliverer.lastCode
+	_, _ = keeper.Verify(ctx, recipient, "wrong1")
+	_, _ = keeper.Verify(ctx, recipient, "wrong2")
+	ok, err = keeper.Verify(ctx, recipient, code)
+	if !ok || err != nil {
+		t.Errorf("Expected success on final allowed attempt, got ok=%t err=%v", ok, err)
+	}
 }
 
 func TestHTTPHandler(t *testing.T) {

@@ -3,6 +3,7 @@ package otp
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"errors"
 	"math/big"
 	"time"
@@ -84,26 +85,28 @@ func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (boo
 		return false, err
 	}
 
-	// Increment attempts first
-	if err := k.store.IncrementAttempts(ctx, recipient); err != nil {
-		return false, err
-	}
-	meta.Attempts++
-
-	// Verify maximum attempts
 	if meta.Attempts >= k.cfg.MaxRetries {
 		_ = k.store.Delete(ctx, recipient)
 		return false, ErrMaxRetriesExceeded
 	}
 
-	// Compare codes
-	if meta.Code != code {
-		return false, ErrInvalidCode
+	// Compare codes in constant time before incrementing attempts so the final allowed attempt can succeed.
+	if subtle.ConstantTimeCompare([]byte(meta.Code), []byte(code)) == 1 {
+		_ = k.store.Delete(ctx, recipient)
+		return true, nil
 	}
 
-	// Success! Delete token and allow entry
-	_ = k.store.Delete(ctx, recipient)
-	return true, nil
+	if err := k.store.IncrementAttempts(ctx, recipient); err != nil {
+		return false, err
+	}
+	meta.Attempts++
+
+	if meta.Attempts >= k.cfg.MaxRetries {
+		_ = k.store.Delete(ctx, recipient)
+		return false, ErrMaxRetriesExceeded
+	}
+
+	return false, ErrInvalidCode
 }
 
 // SecureNumericGenerator generates a cryptographically secure string of digits.
