@@ -3,6 +3,7 @@ package otp
 import (
 	"container/list"
 	"context"
+	"crypto/subtle"
 	"errors"
 	"sync"
 	"time"
@@ -30,6 +31,13 @@ type Store interface {
 	Get(ctx context.Context, key string) (TokenMetadata, error)
 	IncrementAttempts(ctx context.Context, key string) error
 	Delete(ctx context.Context, key string) error
+}
+
+// AtomicVerifier is an optional interface that Store implementations (such as Redis/Valkey Lua
+// scripts, SQL transactions, or memoryStore) can implement to perform verify-and-consume
+// atomically across replicas without relying on an in-process mutex.
+type AtomicVerifier interface {
+	VerifyAndConsume(ctx context.Context, key, code string, maxRetries int) (bool, error)
 }
 
 type memoryTokenEntry struct {
@@ -117,9 +125,49 @@ func (s *memoryStore) IncrementAttempts(ctx context.Context, key string) error {
 	if !ok {
 		return ErrNotFound
 	}
+	if time.Now().After(entry.meta.ExpiresAt) {
+		s.lru.Remove(entry.lruElem)
+		delete(s.tokens, key)
+		return ErrExpired
+	}
 	entry.meta.Attempts++
 	s.lru.MoveToFront(entry.lruElem)
 	return nil
+}
+
+// VerifyAndConsume atomically verifies code against the stored token, deleting it on success or
+// max-retries exhaustion, and incrementing attempts on mismatch.
+func (s *memoryStore) VerifyAndConsume(ctx context.Context, key, code string, maxRetries int) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, ok := s.tokens[key]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if time.Now().After(entry.meta.ExpiresAt) {
+		s.lru.Remove(entry.lruElem)
+		delete(s.tokens, key)
+		return false, ErrExpired
+	}
+	if entry.meta.Attempts >= maxRetries {
+		s.lru.Remove(entry.lruElem)
+		delete(s.tokens, key)
+		return false, ErrMaxRetriesExceeded
+	}
+	if subtle.ConstantTimeCompare([]byte(entry.meta.Code), []byte(code)) == 1 {
+		s.lru.Remove(entry.lruElem)
+		delete(s.tokens, key)
+		return true, nil
+	}
+	entry.meta.Attempts++
+	if entry.meta.Attempts >= maxRetries {
+		s.lru.Remove(entry.lruElem)
+		delete(s.tokens, key)
+		return false, ErrMaxRetriesExceeded
+	}
+	s.lru.MoveToFront(entry.lruElem)
+	return false, ErrInvalidCode
 }
 
 func (s *memoryStore) Delete(ctx context.Context, key string) error {

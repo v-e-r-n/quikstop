@@ -131,8 +131,14 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 }
 
 // Verify checks the provided code against the store, handles retry counts, and cleans up on success.
+// If the underlying Store implements AtomicVerifier, verification is delegated directly without
+// acquiring an in-process shard mutex.
 func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (bool, error) {
 	key := normalizeRecipient(recipient)
+	if av, ok := k.store.(AtomicVerifier); ok {
+		return av.VerifyAndConsume(ctx, key, code, k.cfg.MaxRetries)
+	}
+
 	mu := k.lockFor(key)
 	mu.Lock()
 	defer mu.Unlock()
