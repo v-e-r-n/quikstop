@@ -1,23 +1,32 @@
 package cache
 
 import (
+	"container/list"
 	"context"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
+const defaultMaxMemoryEntries = 100_000
+
 type memoryEntry struct {
+	key       string
 	val       any
 	expiresAt time.Time
+	lruElem   *list.Element
 }
 
 type MemoryOptions struct {
 	SweepInterval time.Duration // Default: 5 minutes
+	MaxEntries    int           // Default: 100,000 (LRU eviction on overflow)
 }
 
 type MemoryCache struct {
-	store       sync.Map
+	mu          sync.Mutex
+	entries     map[string]*memoryEntry
+	lru         *list.List
+	maxEntries  int
 	stopSweeper chan struct{}
 	sweeperDone chan struct{}
 	closeOnce   sync.Once
@@ -26,11 +35,20 @@ type MemoryCache struct {
 
 func NewMemory(opts ...MemoryOptions) *MemoryCache {
 	sweepInterval := 5 * time.Minute
-	if len(opts) > 0 && opts[0].SweepInterval > 0 {
-		sweepInterval = opts[0].SweepInterval
+	maxEntries := defaultMaxMemoryEntries
+	if len(opts) > 0 {
+		if opts[0].SweepInterval > 0 {
+			sweepInterval = opts[0].SweepInterval
+		}
+		if opts[0].MaxEntries > 0 {
+			maxEntries = opts[0].MaxEntries
+		}
 	}
 
 	c := &MemoryCache{
+		entries:     make(map[string]*memoryEntry),
+		lru:         list.New(),
+		maxEntries:  maxEntries,
 		stopSweeper: make(chan struct{}),
 		sweeperDone: make(chan struct{}),
 	}
@@ -49,14 +67,14 @@ func (c *MemoryCache) startSweeper(interval time.Duration) {
 		case <-c.stopSweeper:
 			return
 		case now := <-ticker.C:
-			c.store.Range(func(key, val any) bool {
-				if entry, ok := val.(memoryEntry); ok {
-					if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
-						c.store.Delete(key)
-					}
+			c.mu.Lock()
+			for key, entry := range c.entries {
+				if !entry.expiresAt.IsZero() && now.After(entry.expiresAt) {
+					c.lru.Remove(entry.lruElem)
+					delete(c.entries, key)
 				}
-				return true
-			})
+			}
+			c.mu.Unlock()
 		}
 	}
 }
@@ -66,18 +84,25 @@ func (c *MemoryCache) Get(ctx context.Context, key string, dest any) error {
 		return ErrClosed
 	}
 
-	val, ok := c.store.Load(key)
+	c.mu.Lock()
+	entry, ok := c.entries[key]
 	if !ok {
+		c.mu.Unlock()
 		return ErrNotFound
 	}
 
-	entry := val.(memoryEntry)
 	if !entry.expiresAt.IsZero() && time.Now().After(entry.expiresAt) {
-		c.store.Delete(key)
+		c.lru.Remove(entry.lruElem)
+		delete(c.entries, key)
+		c.mu.Unlock()
 		return ErrNotFound
 	}
 
-	return assign(entry.val, dest)
+	c.lru.MoveToFront(entry.lruElem)
+	val := entry.val
+	c.mu.Unlock()
+
+	return assign(val, dest)
 }
 
 func (c *MemoryCache) Set(ctx context.Context, key string, val any, ttl time.Duration) error {
@@ -85,8 +110,14 @@ func (c *MemoryCache) Set(ctx context.Context, key string, val any, ttl time.Dur
 		return ErrClosed
 	}
 
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	if ttl < 0 {
-		c.store.Delete(key)
+		if existing, ok := c.entries[key]; ok {
+			c.lru.Remove(existing.lruElem)
+			delete(c.entries, key)
+		}
 		return nil
 	}
 
@@ -95,10 +126,29 @@ func (c *MemoryCache) Set(ctx context.Context, key string, val any, ttl time.Dur
 		expiresAt = time.Now().Add(ttl)
 	}
 
-	c.store.Store(key, memoryEntry{
+	if existing, ok := c.entries[key]; ok {
+		existing.val = val
+		existing.expiresAt = expiresAt
+		c.lru.MoveToFront(existing.lruElem)
+		return nil
+	}
+
+	if c.maxEntries > 0 && len(c.entries) >= c.maxEntries {
+		// Evict least-recently-used entry to keep memory bounded.
+		if back := c.lru.Back(); back != nil {
+			oldest := back.Value.(*memoryEntry)
+			c.lru.Remove(back)
+			delete(c.entries, oldest.key)
+		}
+	}
+
+	entry := &memoryEntry{
+		key:       key,
 		val:       val,
 		expiresAt: expiresAt,
-	})
+	}
+	entry.lruElem = c.lru.PushFront(entry)
+	c.entries[key] = entry
 	return nil
 }
 
@@ -106,7 +156,12 @@ func (c *MemoryCache) Delete(ctx context.Context, key string) error {
 	if c.closed.Load() {
 		return ErrClosed
 	}
-	c.store.Delete(key)
+	c.mu.Lock()
+	if existing, ok := c.entries[key]; ok {
+		c.lru.Remove(existing.lruElem)
+		delete(c.entries, key)
+	}
+	c.mu.Unlock()
 	return nil
 }
 
