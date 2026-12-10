@@ -188,6 +188,40 @@ func TestGetClientIP_TrustedProxiesAndHeaders(t *testing.T) {
 		}
 	})
 
+	t.Run("XFF stops on unknown token instead of trusting spoofed left IP", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = "10.0.0.5:8080"
+		req.Header.Set("X-Forwarded-For", "1.2.3.4, unknown")
+
+		if got := limiter.GetClientIP(req); got != "10.0.0.5" {
+			t.Fatalf("expected fallback to peerAddr 10.0.0.5 on unknown token, got %s", got)
+		}
+	})
+
+	t.Run("WithHeader prefers last header value when multiple lines exist", func(t *testing.T) {
+		var limitedIP string
+		lim := limiter.New(0.01, 1,
+			limiter.WithHeader("CF-Connecting-IP"),
+			limiter.WithOnLimit(func(ip string, r *http.Request) {
+				limitedIP = ip
+			}),
+		)
+		defer lim.Close()
+		mw := limiter.Handler(lim)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = "10.0.0.2:1234"
+		req.Header.Add("CF-Connecting-IP", "1.1.1.1")        // spoofed first line
+		req.Header.Add("CF-Connecting-IP", "198.51.100.200") // proxy-appended second line
+		mw.ServeHTTP(httptest.NewRecorder(), req)
+		mw.ServeHTTP(httptest.NewRecorder(), req)
+		if limitedIP != "198.51.100.200" {
+			t.Fatalf("expected last CF-Connecting-IP value 198.51.100.200, got %s", limitedIP)
+		}
+	})
+
 	t.Run("IPv4-mapped IPv6 private RemoteAddr is treated as trusted", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "/", nil)
 		req.RemoteAddr = "[::ffff:10.0.0.5]:8080"

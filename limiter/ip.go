@@ -42,25 +42,36 @@ func extractClientIP(r *http.Request, trusted []netip.Prefix, headers []string) 
 		return peerAddr.String()
 	}
 
-	// 1. Check explicitly opted-in IP headers (e.g. WithHeader("CF-Connecting-IP")).
+	// 1. Check explicitly opted-in IP headers (e.g. WithHeader("CF-Connecting-IP")),
+	// reading from the last header value first so a proxy-appended header beats a spoofed first value.
 	for _, h := range headers {
-		if val := r.Header.Get(h); val != "" {
-			if addr, ok := parseAddr(val); ok {
+		vals := r.Header.Values(h)
+		for i := len(vals) - 1; i >= 0; i-- {
+			if addr, ok := parseAddr(vals[i]); ok {
 				return addr.String()
 			}
 		}
 	}
 
 	// 2. Walk X-Forwarded-For right-to-left across all header lines, stripping
-	// trusted proxy hops and stopping at the first untrusted IP.
+	// trusted proxy hops and stopping at the first untrusted IP or unparseable token.
 	if xffHeaders := r.Header.Values("X-Forwarded-For"); len(xffHeaders) > 0 {
 		var rightmostTrusted string
 		for h := len(xffHeaders) - 1; h >= 0; h-- {
 			parts := strings.Split(xffHeaders[h], ",")
 			for i := len(parts) - 1; i >= 0; i-- {
-				addr, ok := parseAddr(parts[i])
-				if !ok {
+				token := strings.TrimSpace(parts[i])
+				if token == "" {
 					continue
+				}
+				addr, ok := parseAddr(token)
+				if !ok {
+					// Stop walking left on non-IP tokens (e.g. "unknown") so we never
+					// fall through into client-spoofed entries further left.
+					if rightmostTrusted != "" {
+						return rightmostTrusted
+					}
+					return peerAddr.String()
 				}
 				if !isTrustedProxy(addr, trusted) {
 					return addr.String()
