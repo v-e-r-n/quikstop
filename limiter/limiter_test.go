@@ -84,7 +84,7 @@ func TestMiddleware(t *testing.T) {
 
 func TestLimiter_HardeningGuards(t *testing.T) {
 	// 1. Non-positive cleanupInterval must not panic and Close must be idempotent
-	lim := limiter.New(10, 1, limiter.WithCleanupInterval(0), limiter.WithMaxClients(2))
+	lim := limiter.New(10, 1, limiter.WithCleanupInterval(0), limiter.WithMaxClients(2), limiter.WithOverflowPolicy(limiter.OverflowReject))
 	defer func() {
 		lim.Close()
 		lim.Close()

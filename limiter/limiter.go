@@ -53,7 +53,7 @@ func WithMaxClients(max int) Option {
 }
 
 // WithOverflowPolicy configures behavior when maxClients is reached and no idle entries can be pruned.
-// Defaults to OverflowReject.
+// Defaults to OverflowEvictLRU.
 func WithOverflowPolicy(policy OverflowPolicy) Option {
 	return func(l *Limiter) {
 		l.overflowPolicy = policy
@@ -105,7 +105,7 @@ func New(rate float64, burst float64, opts ...Option) *Limiter {
 		rate:            rate,
 		burst:           burst,
 		maxClients:      defaultMaxClients,
-		overflowPolicy:  OverflowReject,
+		overflowPolicy:  OverflowEvictLRU,
 		cleanupInterval: defaultCleanupInterval,
 		ipExtractor:     GetClientIP,
 		stopCh:          make(chan struct{}),

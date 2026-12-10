@@ -96,6 +96,12 @@ var (
 
 type Limiter = limiter.Limiter
 type LimiterOption = limiter.Option
+type LimiterOverflowPolicy = limiter.OverflowPolicy
+
+const (
+	LimiterOverflowReject   = limiter.OverflowReject
+	LimiterOverflowEvictLRU = limiter.OverflowEvictLRU
+)
 
 var (
 	NewLimiter          = limiter.New
@@ -103,6 +109,9 @@ var (
 	GetClientIP         = limiter.GetClientIP
 	WithOnLimit         = limiter.WithOnLimit
 	WithCleanupInterval = limiter.WithCleanupInterval
+	WithMaxClients      = limiter.WithMaxClients
+	WithOverflowPolicy  = limiter.WithOverflowPolicy
+	WithIPExtractor     = limiter.WithIPExtractor
 )
 
 // -----------------------------------------------------------------------------
