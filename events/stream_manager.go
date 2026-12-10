@@ -92,13 +92,15 @@ func (sm *StreamManager) BroadcastToClient(clientID string, data []byte) {
 }
 
 // sendToConn attempts to send data to a connection's channel in a non-blocking way.
+// Holding conn.mu.RLock across the non-blocking select prevents a send-on-closed-channel
+// panic when closeConn concurrently acquires conn.mu.Lock to close conn.Channel.
 func (sm *StreamManager) sendToConn(conn *Connection, data []byte) {
 	conn.mu.RLock()
+	defer conn.mu.RUnlock()
+
 	if conn.closed {
-		conn.mu.RUnlock()
 		return
 	}
-	conn.mu.RUnlock()
 
 	select {
 	case conn.Channel <- data:
