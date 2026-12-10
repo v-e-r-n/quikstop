@@ -1,6 +1,7 @@
 package jwt_test
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -156,6 +157,21 @@ func TestVerifyRejectsMissingExpAndSub(t *testing.T) {
 	}
 	if _, err := jwt.Verify(noSubStr, testSecret); err == nil {
 		t.Error("Expected error for token missing sub claim")
+	}
+}
+
+func TestWeakSecretRejected(t *testing.T) {
+	for _, secret := range [][]byte{nil, {}, []byte("short-secret")} {
+		if _, err := jwt.Generate("user-1", secret, time.Hour); !errors.Is(err, jwt.ErrWeakSecret) {
+			t.Errorf("Generate(%q): expected ErrWeakSecret, got %v", secret, err)
+		}
+		if _, _, err := jwt.GenerateRefreshToken("user-1", secret, time.Hour); !errors.Is(err, jwt.ErrWeakSecret) {
+			t.Errorf("GenerateRefreshToken(%q): expected ErrWeakSecret, got %v", secret, err)
+		}
+		tok, _ := jwt.Generate("user-1", testSecret, time.Hour)
+		if _, err := jwt.Verify(tok, secret); err == nil {
+			t.Errorf("Verify(%q): expected error for weak secret", secret)
+		}
 	}
 }
 

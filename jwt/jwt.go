@@ -18,12 +18,22 @@ const (
 	UserIDContextKey ContextKey = "user_id"
 	// ScopeIDContextKey is the context key under which an optional scope/org/squad ID is stored.
 	ScopeIDContextKey ContextKey = "scope_id"
+	// MinSecretLength is the minimum required HMAC-SHA256 signing secret length in bytes.
+	MinSecretLength = 32
 )
 
 var (
 	ErrInvalidToken = errors.New("invalid or expired token")
 	ErrMissingToken = errors.New("missing authorization token")
+	ErrWeakSecret   = errors.New("jwt secret must be at least 32 bytes")
 )
+
+func validateSecret(secret []byte) error {
+	if len(secret) < MinSecretLength {
+		return ErrWeakSecret
+	}
+	return nil
+}
 
 // Claims represents the standard JWT claims model.
 type Claims struct {
@@ -35,6 +45,9 @@ type Claims struct {
 
 // Generate issues a signed HS256 JWT access token for the given user ID.
 func Generate(userID string, secret []byte, ttl time.Duration, scopeID ...string) (string, error) {
+	if err := validateSecret(secret); err != nil {
+		return "", err
+	}
 	if strings.TrimSpace(userID) == "" {
 		return "", errors.New("user id is required")
 	}
@@ -57,6 +70,9 @@ func Generate(userID string, secret []byte, ttl time.Duration, scopeID ...string
 
 // GenerateRefreshToken issues a signed HS256 JWT refresh token.
 func GenerateRefreshToken(userID string, secret []byte, ttl time.Duration) (string, time.Time, error) {
+	if err := validateSecret(secret); err != nil {
+		return "", time.Time{}, err
+	}
 	if strings.TrimSpace(userID) == "" {
 		return "", time.Time{}, errors.New("user id is required")
 	}
@@ -76,6 +92,9 @@ func GenerateRefreshToken(userID string, secret []byte, ttl time.Duration) (stri
 }
 
 func verifyRaw(tokenStr string, secret []byte) (*Claims, error) {
+	if err := validateSecret(secret); err != nil {
+		return nil, err
+	}
 	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
