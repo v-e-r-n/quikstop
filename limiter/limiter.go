@@ -73,20 +73,32 @@ func WithIPExtractor(fn func(*http.Request) string) Option {
 	}
 }
 
-// WithTrustedProxies configures the CIDR ranges or IP addresses trusted to supply
-// forwarding headers (such as X-Forwarded-For or headers added via WithHeader).
-// Defaults to private and loopback networks (127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12,
-// 192.168.0.0/16, ::1/128, fc00::/7). Passing no arguments disables trusting any proxy.
+// WithTrustedProxies appends the given CIDR ranges or IP addresses to the limiter's
+// trusted proxy set (which defaults to private and loopback networks: 127.0.0.0/8,
+// 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, ::1/128, fc00::/7).
+// Call WithoutTrustedProxies() beforehand if you want to clear the defaults first.
 func WithTrustedProxies(cidrs ...string) Option {
 	return func(l *Limiter) {
-		l.trustedProxies = parseTrustedProxies(cidrs)
+		prefixes := parseTrustedProxies(cidrs)
+		if len(prefixes) > 0 {
+			l.trustedProxies = append(l.trustedProxies[:len(l.trustedProxies):len(l.trustedProxies)], prefixes...)
+		}
+	}
+}
+
+// WithoutTrustedProxies clears the limiter's trusted proxy set (including the default
+// private/loopback networks). Unless subsequent WithTrustedProxies/WithTrustedProxiesFrom
+// options are provided, all forwarding headers are ignored and only r.RemoteAddr is used.
+func WithoutTrustedProxies() Option {
+	return func(l *Limiter) {
+		l.trustedProxies = nil
 	}
 }
 
 // WithTrustedProxiesFrom fetches a newline-delimited list of CIDRs or IP addresses
 // from url (for example, "https://www.cloudflare.com/ips-v4") and appends them to
 // the limiter's trusted proxy set. Blank lines and '#' comments are ignored.
-// May be called multiple times (e.g. for IPv4 and IPv6 lists). Call WithTrustedProxies()
+// May be called multiple times (e.g. for IPv4 and IPv6 lists). Call WithoutTrustedProxies()
 // beforehand if you want to clear the default private/loopback proxy CIDRs first.
 func WithTrustedProxiesFrom(url string) Option {
 	return func(l *Limiter) {

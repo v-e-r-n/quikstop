@@ -221,13 +221,13 @@ func TestGetClientIP_TrustedProxiesAndHeaders(t *testing.T) {
 		}
 	})
 
-	t.Run("WithTrustedProxies custom CIDR and empty disables proxy trust", func(t *testing.T) {
-		var limitedIP string
+	t.Run("WithTrustedProxies is additive and WithoutTrustedProxies disables proxy trust", func(t *testing.T) {
+		var seen []string
 		lim := limiter.New(0.01, 1,
 			limiter.WithTrustedProxies("203.0.113.0/24"),
 			limiter.WithHeader("CF-Connecting-IP"),
 			limiter.WithOnLimit(func(ip string, r *http.Request) {
-				limitedIP = ip
+				seen = append(seen, ip)
 			}),
 		)
 		defer lim.Close()
@@ -235,18 +235,28 @@ func TestGetClientIP_TrustedProxiesAndHeaders(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		}))
 
+		// Custom CIDR is trusted
 		req := httptest.NewRequest("GET", "/", nil)
 		req.RemoteAddr = "203.0.113.5:443"
 		req.Header.Set("CF-Connecting-IP", "198.51.100.55")
 		mw.ServeHTTP(httptest.NewRecorder(), req)
 		mw.ServeHTTP(httptest.NewRecorder(), req)
-		if limitedIP != "198.51.100.55" {
-			t.Fatalf("expected 198.51.100.55 from custom trusted proxy, got %s", limitedIP)
+
+		// Default private proxy is STILL trusted (additive)
+		reqPriv := httptest.NewRequest("GET", "/", nil)
+		reqPriv.RemoteAddr = "10.0.0.9:443"
+		reqPriv.Header.Set("CF-Connecting-IP", "198.51.100.66")
+		mw.ServeHTTP(httptest.NewRecorder(), reqPriv)
+		mw.ServeHTTP(httptest.NewRecorder(), reqPriv)
+
+		if len(seen) != 2 || seen[0] != "198.51.100.55" || seen[1] != "198.51.100.66" {
+			t.Fatalf("expected [198.51.100.55 198.51.100.66], got %v", seen)
 		}
 
-		// Empty WithTrustedProxies() ignores XFF even from 127.0.0.1
+		// WithoutTrustedProxies() ignores XFF even from 127.0.0.1
+		var limitedIP string
 		strict := limiter.New(0.01, 1,
-			limiter.WithTrustedProxies(),
+			limiter.WithoutTrustedProxies(),
 			limiter.WithOnLimit(func(ip string, r *http.Request) {
 				limitedIP = ip
 			}),
@@ -261,7 +271,7 @@ func TestGetClientIP_TrustedProxiesAndHeaders(t *testing.T) {
 		strictMW.ServeHTTP(httptest.NewRecorder(), reqLocal)
 		strictMW.ServeHTTP(httptest.NewRecorder(), reqLocal)
 		if limitedIP != "127.0.0.1" {
-			t.Fatalf("expected 127.0.0.1 when trusted proxies empty, got %s", limitedIP)
+			t.Fatalf("expected 127.0.0.1 when WithoutTrustedProxies is set, got %s", limitedIP)
 		}
 	})
 

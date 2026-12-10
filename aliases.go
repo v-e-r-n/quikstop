@@ -113,6 +113,7 @@ var (
 	WithOverflowPolicy  = limiter.WithOverflowPolicy
 	WithIPExtractor     = limiter.WithIPExtractor
 	WithTrustedProxies     = limiter.WithTrustedProxies
+	WithoutTrustedProxies  = limiter.WithoutTrustedProxies
 	WithTrustedProxiesFrom = limiter.WithTrustedProxiesFrom
 	WithHeader             = limiter.WithHeader
 )
