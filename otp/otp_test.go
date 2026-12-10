@@ -253,4 +253,9 @@ func TestKeeper_CooldownAndBoundedStore(t *testing.T) {
 	if _, err := store.Get(ctx, "a@example.com"); !errors.Is(err, otp.ErrNotFound) {
 		t.Fatalf("expected LRU entry a@example.com to be evicted, got err=%v", err)
 	}
+
+	// 4. Recipient normalization: mixed case / whitespace hits the same cooldown bucket
+	if err := keeper.Knock(ctx, "  C@EXAMPLE.COM "); !errors.Is(err, otp.ErrCooldownActive) {
+		t.Fatalf("expected normalized recipient to hit ErrCooldownActive, got %v", err)
+	}
 }

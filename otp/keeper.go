@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"errors"
+	"hash/fnv"
 	"math/big"
+	"strings"
 	"sync"
 	"time"
 )
@@ -36,12 +38,24 @@ type Config struct {
 	Generator CodeGenerator
 }
 
+const keeperLockShards = 256
+
 // Keeper coordinates OTP request and verification flows.
 type Keeper struct {
-	mu        sync.Mutex
+	locks     [keeperLockShards]sync.Mutex
 	store     Store
 	deliverer Deliverer
 	cfg       Config
+}
+
+func normalizeRecipient(recipient string) string {
+	return strings.ToLower(strings.TrimSpace(recipient))
+}
+
+func (k *Keeper) lockFor(key string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return &k.locks[h.Sum32()%keeperLockShards]
 }
 
 // New creates a new instance of Keeper.
@@ -71,11 +85,13 @@ func New(store Store, deliverer Deliverer, cfg Config) *Keeper {
 
 // Knock generates a verification code, saves it to the store, and delivers it.
 func (k *Keeper) Knock(ctx context.Context, recipient string) error {
-	k.mu.Lock()
+	key := normalizeRecipient(recipient)
+	mu := k.lockFor(key)
+	mu.Lock()
 	if k.cfg.Cooldown > 0 {
-		if existing, err := k.store.Get(ctx, recipient); err == nil {
+		if existing, err := k.store.Get(ctx, key); err == nil {
 			if !existing.CreatedAt.IsZero() && time.Since(existing.CreatedAt) < k.cfg.Cooldown {
-				k.mu.Unlock()
+				mu.Unlock()
 				return ErrCooldownActive
 			}
 		}
@@ -83,7 +99,7 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 
 	code, err := k.cfg.Generator(k.cfg.CodeLength)
 	if err != nil {
-		k.mu.Unlock()
+		mu.Unlock()
 		return err
 	}
 
@@ -95,43 +111,54 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 		Attempts:  0,
 	}
 
-	if err := k.store.Set(ctx, recipient, meta); err != nil {
-		k.mu.Unlock()
+	if err := k.store.Set(ctx, key, meta); err != nil {
+		mu.Unlock()
 		return err
 	}
-	k.mu.Unlock()
+	mu.Unlock()
 
-	return k.deliverer.Deliver(ctx, recipient, code)
+	if err := k.deliverer.Deliver(ctx, recipient, code); err != nil {
+		// Roll back stored token if delivery failed so the user is not blocked by cooldown.
+		mu.Lock()
+		_ = k.store.Delete(ctx, key)
+		mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // Verify checks the provided code against the store, handles retry counts, and cleans up on success.
 func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (bool, error) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
+	key := normalizeRecipient(recipient)
+	mu := k.lockFor(key)
+	mu.Lock()
+	defer mu.Unlock()
 
-	meta, err := k.store.Get(ctx, recipient)
+	meta, err := k.store.Get(ctx, key)
 	if err != nil {
 		return false, err
 	}
 
 	if meta.Attempts >= k.cfg.MaxRetries {
-		_ = k.store.Delete(ctx, recipient)
+		_ = k.store.Delete(ctx, key)
 		return false, ErrMaxRetriesExceeded
 	}
 
 	// Compare codes in constant time before incrementing attempts so the final allowed attempt can succeed.
 	if subtle.ConstantTimeCompare([]byte(meta.Code), []byte(code)) == 1 {
-		_ = k.store.Delete(ctx, recipient)
+		if err := k.store.Delete(ctx, key); err != nil {
+			return false, err
+		}
 		return true, nil
 	}
 
-	if err := k.store.IncrementAttempts(ctx, recipient); err != nil {
+	if err := k.store.IncrementAttempts(ctx, key); err != nil {
 		return false, err
 	}
 	meta.Attempts++
 
 	if meta.Attempts >= k.cfg.MaxRetries {
-		_ = k.store.Delete(ctx, recipient)
+		_ = k.store.Delete(ctx, key)
 		return false, ErrMaxRetriesExceeded
 	}
 
