@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	gojwt "github.com/golang-jwt/jwt/v5"
 	"github.com/v-e-r-n/quikstop/jwt"
 )
 
@@ -119,6 +120,42 @@ func TestRefreshTokens(t *testing.T) {
 	_, err = jwt.VerifyRefreshToken(accessToken, testSecret)
 	if err == nil {
 		t.Error("Expected error when verifying access token as refresh token")
+	}
+
+	// Refresh token must NOT be accepted as an access token
+	if _, err := jwt.Verify(token, testSecret); err == nil {
+		t.Error("Expected error when verifying refresh token as access token")
+	}
+}
+
+func TestVerifyRejectsMissingExpAndSub(t *testing.T) {
+	// Token with no exp claim
+	noExp := gojwt.NewWithClaims(gojwt.SigningMethodHS256, jwt.Claims{
+		UserID:    "user-123",
+		TokenType: "access",
+	})
+	noExpStr, err := noExp.SignedString(testSecret)
+	if err != nil {
+		t.Fatalf("sign noExp: %v", err)
+	}
+	if _, err := jwt.Verify(noExpStr, testSecret); err == nil {
+		t.Error("Expected error for token missing exp claim")
+	}
+
+	// Token with empty sub claim
+	noSub := gojwt.NewWithClaims(gojwt.SigningMethodHS256, jwt.Claims{
+		UserID:    "",
+		TokenType: "access",
+		RegisteredClaims: gojwt.RegisteredClaims{
+			ExpiresAt: gojwt.NewNumericDate(time.Now().Add(time.Hour)),
+		},
+	})
+	noSubStr, err := noSub.SignedString(testSecret)
+	if err != nil {
+		t.Fatalf("sign noSub: %v", err)
+	}
+	if _, err := jwt.Verify(noSubStr, testSecret); err == nil {
+		t.Error("Expected error for token missing sub claim")
 	}
 }
 
