@@ -2,10 +2,19 @@ package mcfeely
 
 import (
 	"context"
+	"errors"
 	"net/smtp"
+	"strings"
 
 	"github.com/v-e-r-n/quikstop/core"
 )
+
+// ErrInvalidHeaderValue is returned when an email header field contains CR, LF, or NUL bytes.
+var ErrInvalidHeaderValue = errors.New("mcfeely: email header contains invalid control characters")
+
+func hasHeaderInjection(val string) bool {
+	return strings.ContainsAny(val, "\r\n\x00")
+}
 
 type SmtpMcFeely struct {
 	host     string
@@ -26,6 +35,10 @@ func NewSmtpMcFeely(host, port, username, password, from string) *SmtpMcFeely {
 }
 
 func (s *SmtpMcFeely) Send(ctx context.Context, to, subject, body string) error {
+	if hasHeaderInjection(to) || hasHeaderInjection(s.from) || hasHeaderInjection(subject) {
+		return ErrInvalidHeaderValue
+	}
+
 	core.Logger().Info("Sending SMTP email",
 		"component", "mcfeely",
 		"to", to,
