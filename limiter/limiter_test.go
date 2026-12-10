@@ -81,3 +81,48 @@ func TestMiddleware(t *testing.T) {
 		t.Errorf("Expected callback IP to be 9.9.9.9, got: %s", callbackIP)
 	}
 }
+
+func TestLimiter_HardeningGuards(t *testing.T) {
+	// 1. Non-positive cleanupInterval must not panic and Close must be idempotent
+	lim := limiter.New(10, 1, limiter.WithCleanupInterval(0), limiter.WithMaxClients(2))
+	defer func() {
+		lim.Close()
+		lim.Close()
+	}()
+
+	if !lim.Allow("1.1.1.1") {
+		t.Fatal("expected 1.1.1.1 allowed")
+	}
+	if !lim.Allow("2.2.2.2") {
+		t.Fatal("expected 2.2.2.2 allowed")
+	}
+	// Map is now at maxClients=2; a 3rd distinct IP must be rejected fail-closed
+	if lim.Allow("3.3.3.3") {
+		t.Fatal("expected 3.3.3.3 rejected when maxClients cap is reached")
+	}
+
+	// 2. burst < 1 must never allow requests
+	zeroBurst := limiter.New(10, 0)
+	defer zeroBurst.Close()
+	if zeroBurst.Allow("4.4.4.4") {
+		t.Fatal("expected burst=0 to reject requests")
+	}
+
+	// 3. Custom IP extractor
+	custom := limiter.New(0.1, 1, limiter.WithIPExtractor(func(r *http.Request) string {
+		return r.Header.Get("X-Custom-Client")
+	}))
+	defer custom.Close()
+	mw := limiter.Handler(custom)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest("GET", "/test", nil)
+	req.Header.Set("X-Custom-Client", "tenant-a")
+	rr1 := httptest.NewRecorder()
+	mw.ServeHTTP(rr1, req)
+	rr2 := httptest.NewRecorder()
+	mw.ServeHTTP(rr2, req)
+	if rr1.Code != http.StatusOK || rr2.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 200 then 429 with custom extractor, got %d then %d", rr1.Code, rr2.Code)
+	}
+}
