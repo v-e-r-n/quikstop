@@ -118,9 +118,12 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 	mu.Unlock()
 
 	if err := k.deliverer.Deliver(ctx, recipient, code); err != nil {
-		// Roll back stored token if delivery failed so the user is not blocked by cooldown.
+		// Roll back stored token if delivery failed so the user is not blocked by cooldown,
+		// but only if the store still holds the exact token we wrote.
 		mu.Lock()
-		_ = k.store.Delete(ctx, key)
+		if cur, getErr := k.store.Get(ctx, key); getErr == nil && cur.Code == code && cur.CreatedAt.Equal(now) {
+			_ = k.store.Delete(ctx, key)
+		}
 		mu.Unlock()
 		return err
 	}
