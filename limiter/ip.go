@@ -51,21 +51,23 @@ func extractClientIP(r *http.Request, trusted []netip.Prefix, headers []string) 
 		}
 	}
 
-	// 2. Walk X-Forwarded-For right-to-left, stripping trusted proxy hops and stopping
-	// at the first untrusted IP.
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		parts := strings.Split(xff, ",")
+	// 2. Walk X-Forwarded-For right-to-left across all header lines, stripping
+	// trusted proxy hops and stopping at the first untrusted IP.
+	if xffHeaders := r.Header.Values("X-Forwarded-For"); len(xffHeaders) > 0 {
 		var rightmostTrusted string
-		for i := len(parts) - 1; i >= 0; i-- {
-			addr, ok := parseAddr(parts[i])
-			if !ok {
-				continue
-			}
-			if !isTrustedProxy(addr, trusted) {
-				return addr.String()
-			}
-			if rightmostTrusted == "" {
-				rightmostTrusted = addr.String()
+		for h := len(xffHeaders) - 1; h >= 0; h-- {
+			parts := strings.Split(xffHeaders[h], ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				addr, ok := parseAddr(parts[i])
+				if !ok {
+					continue
+				}
+				if !isTrustedProxy(addr, trusted) {
+					return addr.String()
+				}
+				if rightmostTrusted == "" {
+					rightmostTrusted = addr.String()
+				}
 			}
 		}
 		if rightmostTrusted != "" {

@@ -177,6 +177,17 @@ func TestGetClientIP_TrustedProxiesAndHeaders(t *testing.T) {
 		}
 	})
 
+	t.Run("multiple X-Forwarded-For header lines are walked right-to-left", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/", nil)
+		req.RemoteAddr = "10.0.0.5:8080"
+		req.Header.Add("X-Forwarded-For", "1.1.1.1")
+		req.Header.Add("X-Forwarded-For", "198.51.100.30, 172.16.0.2")
+
+		if got := limiter.GetClientIP(req); got != "198.51.100.30" {
+			t.Fatalf("expected 198.51.100.30 from second XFF header, got %s", got)
+		}
+	})
+
 	t.Run("IPv4-mapped IPv6 private RemoteAddr is treated as trusted", func(t *testing.T) {
 		req := httptest.NewRequest("GET", "/", nil)
 		req.RemoteAddr = "[::ffff:10.0.0.5]:8080"
