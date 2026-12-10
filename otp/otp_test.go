@@ -243,11 +243,14 @@ func TestKeeper_CooldownAndBoundedStore(t *testing.T) {
 		t.Fatalf("Knock after cooldown failed: %v", err)
 	}
 
-	// 3. Store capacity (max=2): 2nd distinct recipient succeeds, 3rd returns ErrStoreFull
+	// 3. Store capacity (max=2): 2nd distinct recipient succeeds, 3rd evicts LRU ("a@example.com") and succeeds
 	if err := keeper.Knock(ctx, "b@example.com"); err != nil {
 		t.Fatalf("second recipient Knock failed: %v", err)
 	}
-	if err := keeper.Knock(ctx, "c@example.com"); !errors.Is(err, otp.ErrStoreFull) {
-		t.Fatalf("expected ErrStoreFull when store cap reached, got %v", err)
+	if err := keeper.Knock(ctx, "c@example.com"); err != nil {
+		t.Fatalf("expected 3rd recipient Knock to evict LRU and succeed, got %v", err)
+	}
+	if _, err := store.Get(ctx, "a@example.com"); !errors.Is(err, otp.ErrNotFound) {
+		t.Fatalf("expected LRU entry a@example.com to be evicted, got err=%v", err)
 	}
 }
