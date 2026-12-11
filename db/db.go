@@ -1,16 +1,17 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"io/fs"
 	"os"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/lock"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
@@ -108,24 +109,35 @@ func Connect(connStr string) (*DB, error) {
 	}, nil
 }
 
-var migrateMu sync.Mutex
-
 // Migrate runs database migrations using the provided embedded file system and target folder.
+// On PostgreSQL, a Goose session advisory lock serializes concurrent migrations across replicas.
 func (d *DB) Migrate(embedFS fs.FS, dir string) error {
-	migrateMu.Lock()
-	defer migrateMu.Unlock()
+	migrationsFS := embedFS
+	if dir != "" && dir != "." {
+		sub, err := fs.Sub(embedFS, dir)
+		if err != nil {
+			return fmt.Errorf("failed to open migrations directory %q: %w", dir, err)
+		}
+		migrationsFS = sub
+	}
 
-	dialectName := "sqlite3"
+	dialect := goose.DialectSQLite3
+	var opts []goose.ProviderOption
 	if d.dialect == DialectPostgres {
-		dialectName = "postgres"
+		dialect = goose.DialectPostgres
+		locker, err := lock.NewPostgresSessionLocker()
+		if err != nil {
+			return fmt.Errorf("failed to create postgres session locker: %w", err)
+		}
+		opts = append(opts, goose.WithSessionLocker(locker))
 	}
 
-	goose.SetBaseFS(embedFS)
-	if err := goose.SetDialect(dialectName); err != nil {
-		return fmt.Errorf("failed to set goose dialect: %w", err)
+	provider, err := goose.NewProvider(dialect, d.DB, migrationsFS, opts...)
+	if err != nil {
+		return fmt.Errorf("failed to initialize goose migration provider: %w", err)
 	}
 
-	if err := goose.Up(d.DB, dir); err != nil {
+	if _, err := provider.Up(context.Background()); err != nil {
 		return fmt.Errorf("failed to run migrations: %w", err)
 	}
 

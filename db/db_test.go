@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/fstest"
 
 	"github.com/v-e-r-n/quikstop/db"
 )
@@ -87,4 +88,31 @@ func TestConnectAndQuery(t *testing.T) {
 		t.Fatalf("failed to connect using explicit scheme: %v", err)
 	}
 	dbScheme.Close()
+}
+
+func TestMigrate_EmbeddedSubdirAndIdempotent(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "migrate.db")
+	database, err := db.Connect(dbPath)
+	if err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+	defer database.Close()
+
+	migrations := fstest.MapFS{
+		"migrations/00001_init.sql": &fstest.MapFile{
+			Data: []byte("-- +goose Up\nCREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);\n-- +goose Down\nDROP TABLE items;\n"),
+		},
+	}
+
+	if err := database.Migrate(migrations, "migrations"); err != nil {
+		t.Fatalf("first Migrate failed: %v", err)
+	}
+	// Second Migrate call should be a clean idempotent no-op.
+	if err := database.Migrate(migrations, "migrations"); err != nil {
+		t.Fatalf("second Migrate failed: %v", err)
+	}
+
+	if _, err := database.Exec("INSERT INTO items (id, label) VALUES (1, 'ok')"); err != nil {
+		t.Fatalf("expected migrated table items to exist: %v", err)
+	}
 }
