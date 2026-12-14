@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+COVERAGE_OUT="${COVERAGE_OUT:-coverage.out}"
+RACE="${RACE:-1}"
+MIN_COVERAGE="${MIN_COVERAGE:-}"
+
+append() {
+  local original="${1}"
+  local addition="${2}"
+
+  if [ -n "${original}" ]; then
+    printf '%s,%s' "${original}" "${addition}"
+  else
+    printf '%s' "${addition}"
+  fi
+}
+
+coverpkg() {
+  local output=""
+  local dir
+
+  for dir in cmd internal pkg system; do
+    if [ -d "./${dir}" ]; then
+      output=$(append "${output}" "./${dir}/...")
+    fi
+  done
+
+  if [ -z "${output}" ]; then
+    output="./..."
+  fi
+
+  printf '%s' "${output}"
+}
+
+generate() {
+  local scope="${1:-}"
+  local unit=""
+  local integration=""
+  local -a go_flags=(-count=1 -v "-coverprofile=${COVERAGE_OUT}" "-coverpkg=$(coverpkg)")
+
+  if [ "${RACE}" != "0" ]; then
+    go_flags+=(-race -covermode=atomic)
+  fi
+
+  case "${scope}" in
+    "integration" | "features" | "outside")
+      echo "INTEGRATION TESTS ONLY"
+      integration="1"
+      ;;
+    "unit" | "inside")
+      echo "UNIT TESTS ONLY"
+      unit="1"
+      ;;
+    *)
+      echo "ALL TESTS"
+      unit="1"
+      integration="1"
+      ;;
+  esac
+
+  INTEGRATION="${integration}" UNIT="${unit}" go test "${go_flags[@]}" ./...
+}
+
+total() {
+  local pct
+  pct=$(go tool cover -func="${COVERAGE_OUT}" | awk '/^total:/ {print $NF}')
+  echo
+  echo "TOTAL TEST COVERAGE: ${pct}"
+
+  if [ -n "${MIN_COVERAGE}" ]; then
+    local numeric="${pct%\%}"
+    if awk -v cov="${numeric}" -v min="${MIN_COVERAGE}" 'BEGIN { exit !(cov + 0 < min + 0) }'; then
+      echo "FAIL: coverage ${pct} is below minimum threshold ${MIN_COVERAGE}%" >&2
+      return 1
+    fi
+  fi
+}
+
+display() {
+  local via="${1}"
+  go tool cover "-${via}=${COVERAGE_OUT}"
+}
+
+view() {
+  local via="${1:-}"
+
+  case "${via}" in
+    "browser" | "html")
+      display html
+      ;;
+    "terminal" | "func")
+      echo
+      display func
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
+
+generate "${2:-}" && view "${1:-}" && total

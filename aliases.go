@@ -105,14 +105,14 @@ const (
 )
 
 var (
-	NewLimiter          = limiter.New
-	RateLimitMiddleware = limiter.Handler
-	GetClientIP         = limiter.GetClientIP
-	WithOnLimit         = limiter.WithOnLimit
-	WithCleanupInterval = limiter.WithCleanupInterval
-	WithMaxClients      = limiter.WithMaxClients
-	WithOverflowPolicy  = limiter.WithOverflowPolicy
-	WithIPExtractor     = limiter.WithIPExtractor
+	NewLimiter             = limiter.New
+	RateLimitMiddleware    = limiter.Handler
+	GetClientIP            = limiter.GetClientIP
+	WithOnLimit            = limiter.WithOnLimit
+	WithCleanupInterval    = limiter.WithCleanupInterval
+	WithMaxClients         = limiter.WithMaxClients
+	WithOverflowPolicy     = limiter.WithOverflowPolicy
+	WithIPExtractor        = limiter.WithIPExtractor
 	WithTrustedProxies     = limiter.WithTrustedProxies
 	WithoutTrustedProxies  = limiter.WithoutTrustedProxies
 	WithTrustedProxiesFrom = limiter.WithTrustedProxiesFrom
@@ -165,12 +165,12 @@ var (
 	ErrOTPCooldownActive  = otp.ErrCooldownActive
 	ErrOTPStoreFull       = otp.ErrStoreFull
 
-	NewOTP                 = otp.New
-	NewMemoryOTPStore      = otp.NewMemoryStore
+	NewOTP                   = otp.New
+	NewMemoryOTPStore        = otp.NewMemoryStore
 	NewBoundedMemoryOTPStore = otp.NewBoundedMemoryStore
-	NewConsoleDeliverer  = otp.NewConsoleDeliverer
-	NewOTPHandler        = otp.NewHandler
-	SecureNumericGenerator = otp.SecureNumericGenerator
+	NewConsoleDeliverer      = otp.NewConsoleDeliverer
+	NewOTPHandler            = otp.NewHandler
+	SecureNumericGenerator   = otp.SecureNumericGenerator
 )
 
 // -----------------------------------------------------------------------------
@@ -199,9 +199,9 @@ var (
 	ErrNotFinalized     = rbac.ErrNotFinalized
 	ErrAlreadyFinalized = rbac.ErrAlreadyFinalized
 
-	NewRoleSet          = rbac.NewRoleSet
-	WithRole            = rbac.WithRole
-	RoleFromContext     = rbac.RoleFromContext
+	NewRoleSet      = rbac.NewRoleSet
+	WithRole        = rbac.WithRole
+	RoleFromContext = rbac.RoleFromContext
 )
 
 // -----------------------------------------------------------------------------
@@ -240,6 +240,3 @@ func NewMemoryCache[T any](opts ...CacheMemoryOptions) *TypedCache[T] {
 func WrapTypedCache[T any](c Cache) *TypedCache[T] {
 	return cache.Typed[T](c)
 }
-
-
-

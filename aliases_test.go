@@ -118,4 +118,3 @@ func TestRootAliases(t *testing.T) {
 		t.Fatalf("WrapTypedCache Get failed: got %v (err=%v)", num, err)
 	}
 }
-
