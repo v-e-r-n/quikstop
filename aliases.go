@@ -163,6 +163,7 @@ var (
 	ErrOTPNotFound        = otp.ErrNotFound
 	ErrOTPExpired         = otp.ErrExpired
 	ErrOTPCooldownActive  = otp.ErrCooldownActive
+	ErrOTPLockedOut       = otp.ErrLockedOut
 	ErrOTPStoreFull       = otp.ErrStoreFull
 
 	NewOTP                   = otp.New

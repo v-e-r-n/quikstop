@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 )
@@ -15,14 +16,23 @@ var (
 	ErrStoreFull = errors.New("otp store capacity exceeded")
 )
 
-const defaultMaxTokens = 100_000
+const (
+	defaultMaxTokens  = 100_000
+	cooldownKeyPrefix = "cooldown:"
+	lockoutKeyPrefix  = "lockout:"
+)
 
-// TokenMetadata tracks retry attempts, creation time, and expiration.
+func isControlKey(key string) bool {
+	return strings.HasPrefix(key, cooldownKeyPrefix) || strings.HasPrefix(key, lockoutKeyPrefix)
+}
+
+// TokenMetadata tracks retry attempts, creation time, expiration, and optional lockout deadline.
 type TokenMetadata struct {
-	Code      string
-	CreatedAt time.Time
-	ExpiresAt time.Time
-	Attempts  int
+	Code        string    `json:"code,omitempty"`
+	CreatedAt   time.Time `json:"created_at,omitempty"`
+	ExpiresAt   time.Time `json:"expires_at,omitempty"`
+	LockedUntil time.Time `json:"locked_until,omitempty"`
+	Attempts    int       `json:"attempts,omitempty"`
 }
 
 // Store defines the interface for persisting verification codes.
@@ -46,12 +56,67 @@ type memoryTokenEntry struct {
 	lruElem *list.Element
 }
 
+type boundedLRU struct {
+	entries map[string]*memoryTokenEntry
+	lru     *list.List
+	maxSize int
+}
+
+func newBoundedLRU(maxSize int) boundedLRU {
+	return boundedLRU{
+		entries: make(map[string]*memoryTokenEntry),
+		lru:     list.New(),
+		maxSize: maxSize,
+	}
+}
+
+func (b *boundedLRU) set(key string, meta TokenMetadata) {
+	if existing, exists := b.entries[key]; exists {
+		existing.meta = meta
+		b.lru.MoveToFront(existing.lruElem)
+		return
+	}
+	if len(b.entries) >= b.maxSize {
+		if back := b.lru.Back(); back != nil {
+			oldest := back.Value.(*memoryTokenEntry)
+			b.lru.Remove(back)
+			delete(b.entries, oldest.key)
+		}
+	}
+	entry := &memoryTokenEntry{
+		key:  key,
+		meta: meta,
+	}
+	entry.lruElem = b.lru.PushFront(entry)
+	b.entries[key] = entry
+}
+
+func (b *boundedLRU) get(key string) (TokenMetadata, error) {
+	entry, ok := b.entries[key]
+	if !ok {
+		return TokenMetadata{}, ErrNotFound
+	}
+	if time.Now().After(entry.meta.ExpiresAt) {
+		b.lru.Remove(entry.lruElem)
+		delete(b.entries, key)
+		return TokenMetadata{}, ErrExpired
+	}
+	b.lru.MoveToFront(entry.lruElem)
+	return entry.meta, nil
+}
+
+func (b *boundedLRU) del(key string) {
+	if entry, ok := b.entries[key]; ok {
+		b.lru.Remove(entry.lruElem)
+		delete(b.entries, key)
+	}
+}
+
 // memoryStore is a thread-safe, bounded, O(1) LRU in-memory implementation of Store.
 type memoryStore struct {
-	mu        sync.Mutex
-	tokens    map[string]*memoryTokenEntry
-	lru       *list.List
-	maxTokens int
+	mu       sync.Mutex
+	tokens   boundedLRU
+	controls boundedLRU
 }
 
 // NewMemoryStore creates a new bounded in-memory Store (default cap: 100,000 entries, LRU eviction).
@@ -65,38 +130,23 @@ func NewBoundedMemoryStore(maxTokens int) Store {
 		maxTokens = defaultMaxTokens
 	}
 	return &memoryStore{
-		tokens:    make(map[string]*memoryTokenEntry),
-		lru:       list.New(),
-		maxTokens: maxTokens,
+		tokens:   newBoundedLRU(maxTokens),
+		controls: newBoundedLRU(maxTokens * 2),
 	}
+}
+
+func (s *memoryStore) bucketFor(key string) *boundedLRU {
+	if isControlKey(key) {
+		return &s.controls
+	}
+	return &s.tokens
 }
 
 func (s *memoryStore) Set(ctx context.Context, key string, meta TokenMetadata) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if existing, exists := s.tokens[key]; exists {
-		existing.meta = meta
-		s.lru.MoveToFront(existing.lruElem)
-		return nil
-	}
-
-	// Evict least-recently-used entry in O(1) when at capacity so an attacker
-	// flooding distinct recipients cannot lock out legitimate logins.
-	if len(s.tokens) >= s.maxTokens {
-		if back := s.lru.Back(); back != nil {
-			oldest := back.Value.(*memoryTokenEntry)
-			s.lru.Remove(back)
-			delete(s.tokens, oldest.key)
-		}
-	}
-
-	entry := &memoryTokenEntry{
-		key:  key,
-		meta: meta,
-	}
-	entry.lruElem = s.lru.PushFront(entry)
-	s.tokens[key] = entry
+	s.bucketFor(key).set(key, meta)
 	return nil
 }
 
@@ -104,34 +154,25 @@ func (s *memoryStore) Get(ctx context.Context, key string) (TokenMetadata, error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	entry, ok := s.tokens[key]
-	if !ok {
-		return TokenMetadata{}, ErrNotFound
-	}
-	if time.Now().After(entry.meta.ExpiresAt) {
-		s.lru.Remove(entry.lruElem)
-		delete(s.tokens, key)
-		return TokenMetadata{}, ErrExpired
-	}
-	s.lru.MoveToFront(entry.lruElem)
-	return entry.meta, nil
+	return s.bucketFor(key).get(key)
 }
 
 func (s *memoryStore) IncrementAttempts(ctx context.Context, key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	entry, ok := s.tokens[key]
+	b := s.bucketFor(key)
+	entry, ok := b.entries[key]
 	if !ok {
 		return ErrNotFound
 	}
 	if time.Now().After(entry.meta.ExpiresAt) {
-		s.lru.Remove(entry.lruElem)
-		delete(s.tokens, key)
+		b.lru.Remove(entry.lruElem)
+		delete(b.entries, key)
 		return ErrExpired
 	}
 	entry.meta.Attempts++
-	s.lru.MoveToFront(entry.lruElem)
+	b.lru.MoveToFront(entry.lruElem)
 	return nil
 }
 
@@ -141,41 +182,40 @@ func (s *memoryStore) VerifyAndConsume(ctx context.Context, key, code string, ma
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	entry, ok := s.tokens[key]
+	b := s.bucketFor(key)
+	entry, ok := b.entries[key]
 	if !ok {
 		return false, ErrNotFound
 	}
 	if time.Now().After(entry.meta.ExpiresAt) {
-		s.lru.Remove(entry.lruElem)
-		delete(s.tokens, key)
+		b.lru.Remove(entry.lruElem)
+		delete(b.entries, key)
 		return false, ErrExpired
 	}
 	if entry.meta.Attempts >= maxRetries {
-		s.lru.Remove(entry.lruElem)
-		delete(s.tokens, key)
+		b.lru.Remove(entry.lruElem)
+		delete(b.entries, key)
 		return false, ErrMaxRetriesExceeded
 	}
 	if subtle.ConstantTimeCompare([]byte(entry.meta.Code), []byte(code)) == 1 {
-		s.lru.Remove(entry.lruElem)
-		delete(s.tokens, key)
+		b.lru.Remove(entry.lruElem)
+		delete(b.entries, key)
 		return true, nil
 	}
 	entry.meta.Attempts++
 	if entry.meta.Attempts >= maxRetries {
-		s.lru.Remove(entry.lruElem)
-		delete(s.tokens, key)
+		b.lru.Remove(entry.lruElem)
+		delete(b.entries, key)
 		return false, ErrMaxRetriesExceeded
 	}
-	s.lru.MoveToFront(entry.lruElem)
+	b.lru.MoveToFront(entry.lruElem)
 	return false, ErrInvalidCode
 }
 
 func (s *memoryStore) Delete(ctx context.Context, key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if entry, ok := s.tokens[key]; ok {
-		s.lru.Remove(entry.lruElem)
-		delete(s.tokens, key)
-	}
+
+	s.bucketFor(key).del(key)
 	return nil
 }

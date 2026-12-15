@@ -114,12 +114,20 @@ func TestKeeperMaxRetries(t *testing.T) {
 		t.Errorf("Expected ErrMaxRetriesExceeded, got: %v", err)
 	}
 
-	// Correct code on the final (3rd) allowed attempt must succeed
-	_ = keeper.Knock(ctx, recipient)
+	// Immediate re-Knock for the locked-out recipient must be rejected (H1)
+	if err := keeper.Knock(ctx, recipient); !errors.Is(err, otp.ErrLockedOut) {
+		t.Errorf("Expected ErrLockedOut on immediate re-Knock after max retries, got: %v", err)
+	}
+
+	// Correct code on the final (3rd) allowed attempt must succeed for a fresh recipient
+	recipient2 := "final-attempt@example.com"
+	if err := keeper.Knock(ctx, recipient2); err != nil {
+		t.Fatalf("Knock failed for recipient2: %v", err)
+	}
 	code := deliverer.lastCode
-	_, _ = keeper.Verify(ctx, recipient, "wrong1")
-	_, _ = keeper.Verify(ctx, recipient, "wrong2")
-	ok, err = keeper.Verify(ctx, recipient, code)
+	_, _ = keeper.Verify(ctx, recipient2, "wrong1")
+	_, _ = keeper.Verify(ctx, recipient2, "wrong2")
+	ok, err = keeper.Verify(ctx, recipient2, code)
 	if !ok || err != nil {
 		t.Errorf("Expected success on final allowed attempt, got ok=%t err=%v", ok, err)
 	}
@@ -257,5 +265,163 @@ func TestKeeper_CooldownAndBoundedStore(t *testing.T) {
 	// 4. Recipient normalization: mixed case / whitespace hits the same cooldown bucket
 	if err := keeper.Knock(ctx, "  C@EXAMPLE.COM "); !errors.Is(err, otp.ErrCooldownActive) {
 		t.Fatalf("expected normalized recipient to hit ErrCooldownActive, got %v", err)
+	}
+}
+
+func TestKeeper_CooldownSurvivesMaxRetries(t *testing.T) {
+	store := otp.NewMemoryStore()
+	deliverer := &mockDeliverer{}
+	keeper := otp.New(store, deliverer, otp.Config{
+		CodeLength:  6,
+		TTL:         5 * time.Minute,
+		MaxRetries:  3,
+		Cooldown:    80 * time.Millisecond,
+		LockoutBase: -1, // isolate cooldown persistence from lockout
+	})
+
+	ctx := context.Background()
+	recipient := "cooldown-persist@example.com"
+
+	if err := keeper.Knock(ctx, recipient); err != nil {
+		t.Fatalf("initial Knock failed: %v", err)
+	}
+	_, _ = keeper.Verify(ctx, recipient, "bad1")
+	_, _ = keeper.Verify(ctx, recipient, "bad2")
+	_, err := keeper.Verify(ctx, recipient, "bad3")
+	if !errors.Is(err, otp.ErrMaxRetriesExceeded) {
+		t.Fatalf("expected ErrMaxRetriesExceeded, got %v", err)
+	}
+
+	// Even though the token was deleted, cooldown must still block immediate resend
+	if err := keeper.Knock(ctx, recipient); !errors.Is(err, otp.ErrCooldownActive) {
+		t.Fatalf("expected ErrCooldownActive after token deletion, got %v", err)
+	}
+
+	time.Sleep(90 * time.Millisecond)
+	if err := keeper.Knock(ctx, recipient); err != nil {
+		t.Fatalf("expected Knock to succeed after cooldown expired, got %v", err)
+	}
+}
+
+func TestKeeper_LockoutSurvivesResendsAndClearsOnSuccess(t *testing.T) {
+	store := otp.NewMemoryStore()
+	deliverer := &mockDeliverer{}
+	keeper := otp.New(store, deliverer, otp.Config{
+		CodeLength:       6,
+		TTL:              5 * time.Minute,
+		MaxRetries:       3,
+		Cooldown:         20 * time.Millisecond,
+		LockoutThreshold: 3,
+		LockoutBase:      60 * time.Millisecond,
+		LockoutMax:       240 * time.Millisecond,
+		LockoutWindow:    5 * time.Minute,
+	})
+
+	ctx := context.Background()
+	recipient := "bruteforce@example.com"
+
+	// Round 1: 2 wrong guesses (below per-code MaxRetries=3)
+	if err := keeper.Knock(ctx, recipient); err != nil {
+		t.Fatalf("round 1 Knock: %v", err)
+	}
+	_, _ = keeper.Verify(ctx, recipient, "wrong1")
+	_, _ = keeper.Verify(ctx, recipient, "wrong2")
+
+	// Wait for cooldown and request a fresh code
+	time.Sleep(30 * time.Millisecond)
+	if err := keeper.Knock(ctx, recipient); err != nil {
+		t.Fatalf("round 2 Knock: %v", err)
+	}
+
+	// 1 more wrong guess = 3rd cumulative failure -> triggers lockout even across resends
+	_, err := keeper.Verify(ctx, recipient, "wrong3")
+	if !errors.Is(err, otp.ErrInvalidCode) {
+		t.Fatalf("expected ErrInvalidCode on 3rd cumulative failure, got %v", err)
+	}
+
+	// Subsequent Verify and Knock must both return ErrLockedOut
+	if ok, err := keeper.Verify(ctx, recipient, deliverer.lastCode); ok || !errors.Is(err, otp.ErrLockedOut) {
+		t.Fatalf("expected ErrLockedOut on Verify while locked, got ok=%t err=%v", ok, err)
+	}
+	if err := keeper.Knock(ctx, recipient); !errors.Is(err, otp.ErrLockedOut) {
+		t.Fatalf("expected ErrLockedOut on Knock while locked, got %v", err)
+	}
+
+	// Wait for lockout window to pass, then succeed and verify lockout resets
+	time.Sleep(70 * time.Millisecond)
+	if err := keeper.Knock(ctx, recipient); err != nil {
+		t.Fatalf("Knock after lockout expired failed: %v", err)
+	}
+	if ok, err := keeper.Verify(ctx, recipient, deliverer.lastCode); !ok || err != nil {
+		t.Fatalf("Verify after lockout expired failed: ok=%t err=%v", ok, err)
+	}
+}
+
+func TestKeeper_CodeHashedAtRest(t *testing.T) {
+	store := otp.NewMemoryStore()
+	deliverer := &mockDeliverer{}
+	keeper := otp.New(store, deliverer, otp.Config{
+		CodeLength: 6,
+		TTL:        5 * time.Minute,
+	})
+
+	ctx := context.Background()
+	recipient := "hashcheck@example.com"
+	if err := keeper.Knock(ctx, recipient); err != nil {
+		t.Fatalf("Knock: %v", err)
+	}
+
+	meta, err := store.Get(ctx, recipient)
+	if err != nil {
+		t.Fatalf("store.Get: %v", err)
+	}
+	if meta.Code == deliverer.lastCode {
+		t.Fatalf("expected stored OTP code to be hashed, found plaintext %q", meta.Code)
+	}
+	if len(meta.Code) != 64 {
+		t.Fatalf("expected 64-char SHA-256 hex digest, got len=%d (%q)", len(meta.Code), meta.Code)
+	}
+}
+
+func TestHTTPHandler_LockedOutReturns429(t *testing.T) {
+	store := otp.NewMemoryStore()
+	deliverer := &mockDeliverer{}
+	keeper := otp.New(store, deliverer, otp.Config{
+		CodeLength:  6,
+		TTL:         5 * time.Minute,
+		MaxRetries:  2,
+		Cooldown:    -1,
+		LockoutBase: 1 * time.Minute,
+	})
+	h := otp.NewHandler(keeper, nil)
+
+	// Knock + 2 wrong guesses -> locked out
+	w1 := httptest.NewRecorder()
+	h.Knock(w1, httptest.NewRequest("POST", "/otp", strings.NewReader(`{"email":"lock@example.com"}`)))
+	if w1.Code != http.StatusOK {
+		t.Fatalf("expected 200 on initial Knock, got %d", w1.Code)
+	}
+	for range 2 {
+		w := httptest.NewRecorder()
+		h.Verify(w, httptest.NewRequest("POST", "/verify", strings.NewReader(`{"email":"lock@example.com","code":"000000"}`)))
+	}
+
+	// Knock while locked out -> 429 locked_out
+	wKnock := httptest.NewRecorder()
+	h.Knock(wKnock, httptest.NewRequest("POST", "/otp", strings.NewReader(`{"email":"lock@example.com"}`)))
+	if wKnock.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on locked Knock, got %d", wKnock.Code)
+	}
+	var resp map[string]string
+	_ = json.NewDecoder(wKnock.Body).Decode(&resp)
+	if resp["error"] != "locked_out" {
+		t.Fatalf("expected error=locked_out, got %q", resp["error"])
+	}
+
+	// Verify while locked out -> 429 locked_out
+	wVerify := httptest.NewRecorder()
+	h.Verify(wVerify, httptest.NewRequest("POST", "/verify", strings.NewReader(`{"email":"lock@example.com","code":"123456"}`)))
+	if wVerify.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on locked Verify, got %d", wVerify.Code)
 	}
 }

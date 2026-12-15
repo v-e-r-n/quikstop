@@ -3,7 +3,9 @@ package otp
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"hash/fnv"
 	"math/big"
@@ -16,9 +18,15 @@ var (
 	ErrMaxRetriesExceeded = errors.New("maximum verification attempts exceeded")
 	ErrInvalidCode        = errors.New("verification code is invalid")
 	ErrCooldownActive     = errors.New("otp request cooldown active")
+	ErrLockedOut          = errors.New("recipient temporarily locked out due to repeated failed attempts")
 )
 
-const defaultKnockCooldown = 30 * time.Second
+const (
+	defaultKnockCooldown = 30 * time.Second
+	defaultLockoutBase   = 1 * time.Minute
+	defaultLockoutMax    = 15 * time.Minute
+	defaultLockoutWindow = 1 * time.Hour
+)
 
 // CodeGenerator defines a function signature for custom verification code generators.
 type CodeGenerator func(length int) (string, error)
@@ -31,9 +39,20 @@ type Config struct {
 	TTL time.Duration
 	// MaxRetries specifies how many attempts are allowed before code invalidation (default is 3).
 	MaxRetries int
-	// Cooldown specifies the minimum wait between Knock requests for the same recipient
-	// while an active code exists (default is 30 seconds; set negative to disable).
+	// Cooldown specifies the minimum wait between Knock requests for the same recipient,
+	// persisted across code deletion/invalidation (default is 30 seconds; set negative to disable).
 	Cooldown time.Duration
+	// LockoutThreshold specifies how many cumulative failed verification attempts trigger a
+	// per-recipient lockout (default is MaxRetries).
+	LockoutThreshold int
+	// LockoutBase specifies the initial lockout duration when LockoutThreshold is reached;
+	// subsequent failures double the lockout up to LockoutMax (default is 1 minute; set negative to disable).
+	LockoutBase time.Duration
+	// LockoutMax caps the exponential lockout backoff duration (default is 15 minutes).
+	LockoutMax time.Duration
+	// LockoutWindow specifies how long cumulative failed attempts are remembered for a recipient
+	// (default is 1 hour).
+	LockoutWindow time.Duration
 	// Generator specifies a custom code generator. If nil, a cryptographically secure numeric generator is used.
 	Generator CodeGenerator
 }
@@ -50,6 +69,19 @@ type Keeper struct {
 
 func normalizeRecipient(recipient string) string {
 	return strings.ToLower(strings.TrimSpace(recipient))
+}
+
+func cooldownKey(key string) string {
+	return cooldownKeyPrefix + key
+}
+
+func lockoutKey(key string) string {
+	return lockoutKeyPrefix + key
+}
+
+func hashCode(key, code string) string {
+	sum := sha256.Sum256([]byte(key + "\x00" + code))
+	return hex.EncodeToString(sum[:])
 }
 
 func (k *Keeper) lockFor(key string) *sync.Mutex {
@@ -72,6 +104,21 @@ func New(store Store, deliverer Deliverer, cfg Config) *Keeper {
 	if cfg.Cooldown == 0 {
 		cfg.Cooldown = defaultKnockCooldown
 	}
+	if cfg.LockoutThreshold == 0 {
+		cfg.LockoutThreshold = cfg.MaxRetries
+	}
+	if cfg.LockoutBase == 0 {
+		cfg.LockoutBase = defaultLockoutBase
+	}
+	if cfg.LockoutMax == 0 {
+		cfg.LockoutMax = defaultLockoutMax
+	}
+	if cfg.LockoutMax < cfg.LockoutBase && cfg.LockoutBase > 0 {
+		cfg.LockoutMax = cfg.LockoutBase
+	}
+	if cfg.LockoutWindow == 0 {
+		cfg.LockoutWindow = defaultLockoutWindow
+	}
 	if cfg.Generator == nil {
 		cfg.Generator = SecureNumericGenerator
 	}
@@ -83,14 +130,73 @@ func New(store Store, deliverer Deliverer, cfg Config) *Keeper {
 	}
 }
 
-// Knock generates a verification code, saves it to the store, and delivers it.
+func (k *Keeper) checkLockout(ctx context.Context, key string, now time.Time) error {
+	if k.cfg.LockoutBase <= 0 {
+		return nil
+	}
+	if meta, err := k.store.Get(ctx, lockoutKey(key)); err == nil {
+		if !meta.LockedUntil.IsZero() && now.Before(meta.LockedUntil) {
+			return ErrLockedOut
+		}
+	}
+	return nil
+}
+
+func (k *Keeper) recordFailure(ctx context.Context, key string, now time.Time) {
+	if k.cfg.LockoutBase <= 0 {
+		return
+	}
+	lk := lockoutKey(key)
+	meta, err := k.store.Get(ctx, lk)
+	if err != nil {
+		meta = TokenMetadata{CreatedAt: now}
+	}
+	meta.Attempts++
+
+	ttl := k.cfg.LockoutWindow
+	if meta.Attempts >= k.cfg.LockoutThreshold {
+		step := k.cfg.MaxRetries
+		if step <= 0 {
+			step = 1
+		}
+		strikes := (meta.Attempts - k.cfg.LockoutThreshold) / step
+		if strikes > 10 {
+			strikes = 10
+		}
+		backoff := k.cfg.LockoutBase << strikes
+		if backoff <= 0 || backoff > k.cfg.LockoutMax {
+			backoff = k.cfg.LockoutMax
+		}
+		meta.LockedUntil = now.Add(backoff)
+		if backoff*2 > ttl {
+			ttl = backoff * 2
+		}
+	}
+	meta.ExpiresAt = now.Add(ttl)
+	_ = k.store.Set(ctx, lk, meta)
+}
+
+// Knock generates a verification code, saves its hash to the store, and delivers the code.
 func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 	key := normalizeRecipient(recipient)
+	now := time.Now()
 	mu := k.lockFor(key)
 	mu.Lock()
+
+	if err := k.checkLockout(ctx, key, now); err != nil {
+		mu.Unlock()
+		return err
+	}
+
 	if k.cfg.Cooldown > 0 {
+		if cd, err := k.store.Get(ctx, cooldownKey(key)); err == nil {
+			if now.Before(cd.ExpiresAt) {
+				mu.Unlock()
+				return ErrCooldownActive
+			}
+		}
 		if existing, err := k.store.Get(ctx, key); err == nil {
-			if !existing.CreatedAt.IsZero() && time.Since(existing.CreatedAt) < k.cfg.Cooldown {
+			if !existing.CreatedAt.IsZero() && now.Sub(existing.CreatedAt) < k.cfg.Cooldown {
 				mu.Unlock()
 				return ErrCooldownActive
 			}
@@ -103,9 +209,9 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 		return err
 	}
 
-	now := time.Now()
+	hashed := hashCode(key, code)
 	meta := TokenMetadata{
-		Code:      code,
+		Code:      hashed,
 		CreatedAt: now,
 		ExpiresAt: now.Add(k.cfg.TTL),
 		Attempts:  0,
@@ -115,14 +221,25 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 		mu.Unlock()
 		return err
 	}
+	if k.cfg.Cooldown > 0 {
+		_ = k.store.Set(ctx, cooldownKey(key), TokenMetadata{
+			CreatedAt: now,
+			ExpiresAt: now.Add(k.cfg.Cooldown),
+		})
+	}
 	mu.Unlock()
 
 	if err := k.deliverer.Deliver(ctx, recipient, code); err != nil {
-		// Roll back stored token if delivery failed so the user is not blocked by cooldown,
+		// Roll back stored token and cooldown if delivery failed so the user is not blocked,
 		// but only if the store still holds the exact token we wrote.
 		mu.Lock()
-		if cur, getErr := k.store.Get(ctx, key); getErr == nil && cur.Code == code && cur.CreatedAt.Equal(now) {
+		if cur, getErr := k.store.Get(ctx, key); getErr == nil && cur.Code == hashed && cur.CreatedAt.Equal(now) {
 			_ = k.store.Delete(ctx, key)
+			if k.cfg.Cooldown > 0 {
+				if cd, cdErr := k.store.Get(ctx, cooldownKey(key)); cdErr == nil && cd.CreatedAt.Equal(now) {
+					_ = k.store.Delete(ctx, cooldownKey(key))
+				}
+			}
 		}
 		mu.Unlock()
 		return err
@@ -130,18 +247,41 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 	return nil
 }
 
-// Verify checks the provided code against the store, handles retry counts, and cleans up on success.
+// Verify checks the provided code against the store, handles retry counts, tracks per-recipient
+// lockout backoff across resends, and cleans up on success.
 // If the underlying Store implements AtomicVerifier, verification is delegated directly without
-// acquiring an in-process shard mutex.
+// acquiring an in-process shard mutex for the token check.
 func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (bool, error) {
 	key := normalizeRecipient(recipient)
+	now := time.Now()
+	if err := k.checkLockout(ctx, key, now); err != nil {
+		return false, err
+	}
+
+	hashed := hashCode(key, code)
+
 	if av, ok := k.store.(AtomicVerifier); ok {
-		return av.VerifyAndConsume(ctx, key, code, k.cfg.MaxRetries)
+		verified, err := av.VerifyAndConsume(ctx, key, hashed, k.cfg.MaxRetries)
+		if verified && err == nil {
+			_ = k.store.Delete(ctx, lockoutKey(key))
+			return true, nil
+		}
+		if errors.Is(err, ErrInvalidCode) || errors.Is(err, ErrMaxRetriesExceeded) {
+			mu := k.lockFor(key)
+			mu.Lock()
+			k.recordFailure(ctx, key, time.Now())
+			mu.Unlock()
+		}
+		return verified, err
 	}
 
 	mu := k.lockFor(key)
 	mu.Lock()
 	defer mu.Unlock()
+
+	if err := k.checkLockout(ctx, key, time.Now()); err != nil {
+		return false, err
+	}
 
 	meta, err := k.store.Get(ctx, key)
 	if err != nil {
@@ -150,14 +290,16 @@ func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (boo
 
 	if meta.Attempts >= k.cfg.MaxRetries {
 		_ = k.store.Delete(ctx, key)
+		k.recordFailure(ctx, key, time.Now())
 		return false, ErrMaxRetriesExceeded
 	}
 
-	// Compare codes in constant time before incrementing attempts so the final allowed attempt can succeed.
-	if subtle.ConstantTimeCompare([]byte(meta.Code), []byte(code)) == 1 {
+	// Compare hashed codes in constant time before incrementing attempts so the final allowed attempt can succeed.
+	if subtle.ConstantTimeCompare([]byte(meta.Code), []byte(hashed)) == 1 {
 		if err := k.store.Delete(ctx, key); err != nil {
 			return false, err
 		}
+		_ = k.store.Delete(ctx, lockoutKey(key))
 		return true, nil
 	}
 
@@ -165,6 +307,7 @@ func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (boo
 		return false, err
 	}
 	meta.Attempts++
+	k.recordFailure(ctx, key, time.Now())
 
 	if meta.Attempts >= k.cfg.MaxRetries {
 		_ = k.store.Delete(ctx, key)
