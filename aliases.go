@@ -151,6 +151,8 @@ var (
 
 type OTPKeeper = otp.Keeper
 type OTPStore = otp.Store
+type OTPAtomicVerifier = otp.AtomicVerifier
+type OTPRedisStore = otp.RedisStore
 type OTPDeliverer = otp.Deliverer
 type OTPConfig = otp.Config
 type OTPTokenMetadata = otp.TokenMetadata
@@ -169,6 +171,9 @@ var (
 	NewOTP                   = otp.New
 	NewMemoryOTPStore        = otp.NewMemoryStore
 	NewBoundedMemoryOTPStore = otp.NewBoundedMemoryStore
+	NewRedisOTPStore         = otp.NewRedisStore
+	NewRedisOTPStoreFromURL  = otp.NewRedisStoreFromURL
+	OpenOTPStore             = otp.OpenStore
 	NewConsoleDeliverer      = otp.NewConsoleDeliverer
 	NewOTPHandler            = otp.NewHandler
 	SecureNumericGenerator   = otp.SecureNumericGenerator
