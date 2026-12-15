@@ -9,28 +9,25 @@ import (
 //
 // Supported Schemes:
 //   - "memory://" or "" (fallback to in-memory store)
-//   - "redis://user:pass@host:port/db" or "rediss://" (Redis / Valkey)
-//   - "memcached://host1:port,host2:port" (Memcached cluster)
+//   - "redis://", "rediss://", "valkey://", "valkeys://" (Redis / Valkey)
 func OpenUniversal(dsn string) (Cache, error) {
 	if dsn == "" || strings.HasPrefix(dsn, "memory://") {
 		return NewMemory(), nil
+	}
+
+	if strings.HasPrefix(dsn, "valkeys://") {
+		dsn = "rediss://" + strings.TrimPrefix(dsn, "valkeys://")
+	} else if strings.HasPrefix(dsn, "valkey://") {
+		dsn = "redis://" + strings.TrimPrefix(dsn, "valkey://")
 	}
 
 	if strings.HasPrefix(dsn, "redis://") || strings.HasPrefix(dsn, "rediss://") {
 		return NewRedis(RedisOptions{URL: dsn})
 	}
 
-	if strings.HasPrefix(dsn, "memcached://") {
-		serverList := strings.TrimPrefix(dsn, "memcached://")
-		servers := strings.Split(serverList, ",")
-		return NewMemcached(MemcachedOptions{Servers: servers})
-	}
-
-	scheme := dsn
+	scheme := "<missing-scheme>"
 	if idx := strings.Index(dsn, "://"); idx != -1 {
 		scheme = dsn[:idx]
-	} else {
-		scheme = "<missing-scheme>"
 	}
 	return nil, fmt.Errorf("cache: unsupported scheme %q", scheme)
 }

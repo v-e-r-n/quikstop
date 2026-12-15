@@ -219,7 +219,6 @@ type UniversalCache = cache.Cache
 type TypedCache[T any] = cache.TypedCache[T]
 type CacheMemoryOptions = cache.MemoryOptions
 type CacheRedisOptions = cache.RedisOptions
-type CacheMemcachedOptions = cache.MemcachedOptions
 
 var (
 	ErrCacheNotFound    = cache.ErrNotFound
@@ -229,7 +228,6 @@ var (
 	OpenUniversalCache      = cache.OpenUniversal
 	NewUniversalMemoryCache = cache.NewMemory
 	NewRedisCache           = cache.NewRedis
-	NewMemcachedCache       = cache.NewMemcached
 )
 
 // OpenCache opens a cache from DSN and returns a type-safe generic TypedCache[T].

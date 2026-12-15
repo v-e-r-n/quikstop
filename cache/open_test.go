@@ -45,27 +45,19 @@ func TestOpenUniversal_Schemes(t *testing.T) {
 	}
 	_ = c.Close()
 
-	// 3. Redis scheme parsing
-	c, err = OpenUniversal("redis://localhost:6379/0")
-	if err != nil {
-		t.Fatalf("expected nil err for valid redis DSN, got %v", err)
+	// 3. Redis & Valkey scheme parsing
+	for _, dsn := range []string{"redis://localhost:6379/0", "valkey://localhost:6379/0", "valkeys://localhost:6379/1"} {
+		c, err = OpenUniversal(dsn)
+		if err != nil {
+			t.Fatalf("expected nil err for valid DSN %q, got %v", dsn, err)
+		}
+		if _, ok := c.(*RedisCache); !ok {
+			t.Errorf("expected *RedisCache for %q, got %T", dsn, c)
+		}
+		_ = c.Close()
 	}
-	if _, ok := c.(*RedisCache); !ok {
-		t.Errorf("expected *RedisCache, got %T", c)
-	}
-	_ = c.Close()
 
-	// 4. Memcached scheme parsing
-	c, err = OpenUniversal("memcached://10.0.0.1:11211,10.0.0.2:11211")
-	if err != nil {
-		t.Fatalf("expected nil err for valid memcached DSN, got %v", err)
-	}
-	if _, ok := c.(*MemcachedCache); !ok {
-		t.Errorf("expected *MemcachedCache, got %T", c)
-	}
-	_ = c.Close()
-
-	// 5. Unsupported scheme
+	// 4. Unsupported scheme
 	_, err = OpenUniversal("unknown://localhost")
 	if err == nil {
 		t.Fatalf("expected error for unsupported scheme, got nil")
