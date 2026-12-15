@@ -67,6 +67,10 @@ func (h *Handler) Knock(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.keeper.Knock(r.Context(), recipient); err != nil {
+		if errors.Is(err, ErrLockedOut) {
+			h.writeError(w, "locked_out", http.StatusTooManyRequests)
+			return
+		}
 		if errors.Is(err, ErrCooldownActive) {
 			h.writeError(w, "cooldown_active", http.StatusTooManyRequests)
 			return
@@ -109,6 +113,10 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 
 	ok, err := h.keeper.Verify(r.Context(), recipient, req.Code)
 	if err != nil {
+		if errors.Is(err, ErrLockedOut) {
+			h.writeError(w, "locked_out", http.StatusTooManyRequests)
+			return
+		}
 		if errors.Is(err, ErrInvalidCode) {
 			h.writeError(w, "invalid_code", http.StatusUnauthorized)
 			return

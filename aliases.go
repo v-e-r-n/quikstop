@@ -105,14 +105,14 @@ const (
 )
 
 var (
-	NewLimiter          = limiter.New
-	RateLimitMiddleware = limiter.Handler
-	GetClientIP         = limiter.GetClientIP
-	WithOnLimit         = limiter.WithOnLimit
-	WithCleanupInterval = limiter.WithCleanupInterval
-	WithMaxClients      = limiter.WithMaxClients
-	WithOverflowPolicy  = limiter.WithOverflowPolicy
-	WithIPExtractor     = limiter.WithIPExtractor
+	NewLimiter             = limiter.New
+	RateLimitMiddleware    = limiter.Handler
+	GetClientIP            = limiter.GetClientIP
+	WithOnLimit            = limiter.WithOnLimit
+	WithCleanupInterval    = limiter.WithCleanupInterval
+	WithMaxClients         = limiter.WithMaxClients
+	WithOverflowPolicy     = limiter.WithOverflowPolicy
+	WithIPExtractor        = limiter.WithIPExtractor
 	WithTrustedProxies     = limiter.WithTrustedProxies
 	WithoutTrustedProxies  = limiter.WithoutTrustedProxies
 	WithTrustedProxiesFrom = limiter.WithTrustedProxiesFrom
@@ -151,6 +151,8 @@ var (
 
 type OTPKeeper = otp.Keeper
 type OTPStore = otp.Store
+type OTPAtomicVerifier = otp.AtomicVerifier
+type OTPRedisStore = otp.RedisStore
 type OTPDeliverer = otp.Deliverer
 type OTPConfig = otp.Config
 type OTPTokenMetadata = otp.TokenMetadata
@@ -163,14 +165,18 @@ var (
 	ErrOTPNotFound        = otp.ErrNotFound
 	ErrOTPExpired         = otp.ErrExpired
 	ErrOTPCooldownActive  = otp.ErrCooldownActive
+	ErrOTPLockedOut       = otp.ErrLockedOut
 	ErrOTPStoreFull       = otp.ErrStoreFull
 
-	NewOTP                 = otp.New
-	NewMemoryOTPStore      = otp.NewMemoryStore
+	NewOTP                   = otp.New
+	NewMemoryOTPStore        = otp.NewMemoryStore
 	NewBoundedMemoryOTPStore = otp.NewBoundedMemoryStore
-	NewConsoleDeliverer  = otp.NewConsoleDeliverer
-	NewOTPHandler        = otp.NewHandler
-	SecureNumericGenerator = otp.SecureNumericGenerator
+	NewRedisOTPStore         = otp.NewRedisStore
+	NewRedisOTPStoreFromURL  = otp.NewRedisStoreFromURL
+	OpenOTPStore             = otp.OpenStore
+	NewConsoleDeliverer      = otp.NewConsoleDeliverer
+	NewOTPHandler            = otp.NewHandler
+	SecureNumericGenerator   = otp.SecureNumericGenerator
 )
 
 // -----------------------------------------------------------------------------
@@ -199,9 +205,9 @@ var (
 	ErrNotFinalized     = rbac.ErrNotFinalized
 	ErrAlreadyFinalized = rbac.ErrAlreadyFinalized
 
-	NewRoleSet          = rbac.NewRoleSet
-	WithRole            = rbac.WithRole
-	RoleFromContext     = rbac.RoleFromContext
+	NewRoleSet      = rbac.NewRoleSet
+	WithRole        = rbac.WithRole
+	RoleFromContext = rbac.RoleFromContext
 )
 
 // -----------------------------------------------------------------------------
@@ -213,7 +219,6 @@ type UniversalCache = cache.Cache
 type TypedCache[T any] = cache.TypedCache[T]
 type CacheMemoryOptions = cache.MemoryOptions
 type CacheRedisOptions = cache.RedisOptions
-type CacheMemcachedOptions = cache.MemcachedOptions
 
 var (
 	ErrCacheNotFound    = cache.ErrNotFound
@@ -223,7 +228,6 @@ var (
 	OpenUniversalCache      = cache.OpenUniversal
 	NewUniversalMemoryCache = cache.NewMemory
 	NewRedisCache           = cache.NewRedis
-	NewMemcachedCache       = cache.NewMemcached
 )
 
 // OpenCache opens a cache from DSN and returns a type-safe generic TypedCache[T].
@@ -240,6 +244,3 @@ func NewMemoryCache[T any](opts ...CacheMemoryOptions) *TypedCache[T] {
 func WrapTypedCache[T any](c Cache) *TypedCache[T] {
 	return cache.Typed[T](c)
 }
-
-
-

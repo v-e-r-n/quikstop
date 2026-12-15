@@ -198,4 +198,3 @@ func TestWeakSecretRejected(t *testing.T) {
 		}
 	}
 }
-
