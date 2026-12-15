@@ -43,12 +43,12 @@ func Connect(connStr string) (*DB, error) {
 		dialect = DialectPostgres
 		dsn = connStr // Postgres expects the full URL DSN
 
-	// Detect explicit SQLite scheme
+		// Detect explicit SQLite scheme
 	} else if strings.HasPrefix(connStr, "sqlite://") {
 		dialect = DialectSQLite3
 		dsn = strings.TrimPrefix(connStr, "sqlite://")
 
-	// Fallback to SQLite by default (e.g. raw file path or ":memory:")
+		// Fallback to SQLite by default (e.g. raw file path or ":memory:")
 	} else {
 		dialect = DialectSQLite3
 		dsn = connStr

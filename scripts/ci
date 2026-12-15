@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+SKIP_FMT="${SKIP_FMT:-0}"
+SKIP_VULNCHECK="${SKIP_VULNCHECK:-0}"
+
+step() {
+  echo
+  echo "==> $1"
+}
+
+if [ "${SKIP_FMT}" = "0" ]; then
+  step "gofmt check"
+  unformatted=$(gofmt -l .)
+  if [ -n "${unformatted}" ]; then
+    echo "The following Go files are not formatted (run 'gofmt -w .'):" >&2
+    echo "${unformatted}" >&2
+    exit 1
+  fi
+  echo "OK"
+fi
+
+step "go vet"
+go vet ./...
+echo "OK"
+
+step "go build"
+go build ./...
+echo "OK"
+
+if [ "${SKIP_VULNCHECK}" = "0" ]; then
+  step "govulncheck"
+  if command -v govulncheck >/dev/null 2>&1; then
+    govulncheck ./...
+  else
+    go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+  fi
+fi
+
+step "tests & coverage (blanket)"
+"${SCRIPT_DIR}/blanket" "${1:-none}" "${2:-all}"

@@ -10,7 +10,7 @@ import (
 type SSEConfig struct {
 	HeartbeatInterval time.Duration
 	// ContextExtractor verifies the request context and returns ClientSession authentication details.
-	ContextExtractor  func(r *http.Request) (ClientSession, error)
+	ContextExtractor func(r *http.Request) (ClientSession, error)
 }
 
 // NewSSEHandler returns an http.HandlerFunc that handles SSE connections.
