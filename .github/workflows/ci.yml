@@ -21,6 +21,18 @@ jobs:
   ci:
     name: Build, Vet, Vulncheck & Coverage
     runs-on: ubuntu-latest
+    services:
+      valkey:
+        image: valkey/valkey:8-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "valkey-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+    env:
+      TEST_VALKEY_URL: valkey://localhost:6379/0
     steps:
       - name: Checkout
         uses: actions/checkout@v4
