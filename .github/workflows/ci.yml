@@ -21,8 +21,6 @@ jobs:
   ci:
     name: Build, Vet, Vulncheck & Coverage
     runs-on: ubuntu-latest
-    env:
-      GOPRIVATE: github.com/v-e-r-n/*
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -32,13 +30,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-
-      - name: Configure Git for private VernAI modules (if token provided)
-        if: ${{ env.VERN_GH_TOKEN != '' }}
-        env:
-          VERN_GH_TOKEN: ${{ secrets.VERN_GH_TOKEN }}
-        run: |
-          git config --global url."https://x-access-token:${VERN_GH_TOKEN}@github.com/v-e-r-n/".insteadOf "https://github.com/v-e-r-n/"
 
       - name: Run CI & Coverage (scripts/ci)
         run: |
