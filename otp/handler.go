@@ -117,20 +117,11 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 			h.writeError(w, "locked_out", http.StatusTooManyRequests)
 			return
 		}
-		if errors.Is(err, ErrInvalidCode) {
+		if errors.Is(err, ErrInvalidCode) ||
+			errors.Is(err, ErrMaxRetriesExceeded) ||
+			errors.Is(err, ErrExpired) ||
+			errors.Is(err, ErrNotFound) {
 			h.writeError(w, "invalid_code", http.StatusUnauthorized)
-			return
-		}
-		if errors.Is(err, ErrMaxRetriesExceeded) {
-			h.writeError(w, "max_retries_exceeded", http.StatusForbidden)
-			return
-		}
-		if errors.Is(err, ErrExpired) {
-			h.writeError(w, "code_expired", http.StatusGone)
-			return
-		}
-		if errors.Is(err, ErrNotFound) {
-			h.writeError(w, "not_found", http.StatusNotFound)
 			return
 		}
 		h.writeError(w, "verification error", http.StatusInternalServerError)
@@ -138,13 +129,13 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !ok {
-		h.writeError(w, "verification failed", http.StatusBadRequest)
+		h.writeError(w, "invalid_code", http.StatusUnauthorized)
 		return
 	}
 
-	// Code was verified successfully! Trigger the callback.
+	// Code was verified successfully! Trigger the callback with normalized recipient.
 	if h.onSuccess != nil {
-		h.onSuccess(w, r, recipient)
+		h.onSuccess(w, r, normalizeRecipient(recipient))
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

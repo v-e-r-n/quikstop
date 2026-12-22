@@ -46,22 +46,29 @@ func TestDispatcher_NoHeadOfLineBlockingAndResolveTimeout(t *testing.T) {
 	}
 }
 
-func TestStreamManager_GlobalMaxTotalConnsEvictsOldest(t *testing.T) {
+func TestStreamManager_GlobalMaxTotalConnsFailsClosed(t *testing.T) {
 	sm := NewStreamManager(WithMaxTotalConns(2))
 
 	c1 := sm.Connect(ClientSession{ClientID: "client-1"})
 	c2 := sm.Connect(ClientSession{ClientID: "client-2"})
 	c3 := sm.Connect(ClientSession{ClientID: "client-3"})
+	defer sm.Disconnect(c1.ID)
 	defer sm.Disconnect(c2.ID)
-	defer sm.Disconnect(c3.ID)
 
-	// c1 should have been closed and evicted when c3 connected
+	if c1 == nil || c2 == nil {
+		t.Fatal("expected first two connections to succeed")
+	}
+	if c3 != nil {
+		t.Fatal("expected 3rd connection to fail closed (nil) when global cap is reached")
+	}
+	// Existing client-1 connection must remain open and reachable
+	sm.BroadcastToClient("client-1", []byte("hello"))
 	select {
-	case _, ok := <-c1.Channel:
-		if ok {
-			t.Fatal("expected evicted connection c1 channel to be closed")
+	case msg := <-c1.Channel:
+		if string(msg) != "hello" {
+			t.Fatalf("unexpected message: %q", msg)
 		}
 	default:
-		t.Fatal("expected evicted connection c1 channel to be closed immediately")
+		t.Fatal("expected client-1 to remain connected and receive broadcasts")
 	}
 }

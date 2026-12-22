@@ -22,32 +22,47 @@ func main() {
 	quikstop.SetLogger(quikstop.Logger())
 
 	// 2. Configuration Helpers
-	jwtSecret := []byte(quikstop.GetEnv("JWT_SECRET", "super-secret-key-1234567890123456"))
+	jwtSecretStr, err := quikstop.ReqEnv("JWT_SECRET") // >= 32 bytes required
+	if err != nil {
+		log.Fatal(err)
+	}
+	jwtSecret := []byte(jwtSecretStr)
 	addr := quikstop.ResolveAddr("HOST", []string{"PORT", "HTTP_PORT"}, "8080")
 
 	// 3. Router & Middleware
 	mux := http.NewServeMux()
 	limiter := quikstop.NewLimiter(10.0, 20.0) // 10 req/s, burst 20
+	defer limiter.Close()
 	auth := quikstop.AuthMiddleware(jwtSecret)
 
 	mux.HandleFunc("POST /api/v1/login", func(w http.ResponseWriter, r *http.Request) {
-		token, _ := quikstop.GenerateJWT("user-123", jwtSecret, 24*time.Hour)
-		quikstop.JSON(w, http.StatusOK, map[string]string{"token": token})
+		token, err := quikstop.GenerateJWT("user-123", jwtSecret, 24*time.Hour)
+		if err != nil {
+			_ = quikstop.Error(w, http.StatusInternalServerError, "token_error", "Failed to issue token")
+			return
+		}
+		_ = quikstop.JSON(w, http.StatusOK, map[string]string{"token": token})
 	})
 
 	mux.Handle("GET /api/v1/profile", auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		userID := quikstop.UserIDFromContext(r.Context())
-		quikstop.JSON(w, http.StatusOK, map[string]string{"user_id": userID})
+		_ = quikstop.JSON(w, http.StatusOK, map[string]string{"user_id": userID})
 	})))
 
-	// 4. Graceful Shutdown Server
-	stack := quikstop.CORS()(quikstop.RateLimitMiddleware(limiter)(mux))
+	// 4. Graceful Shutdown Server (with explicit timeouts)
+	stack := quikstop.CORS(quikstop.WithCORSOrigins("https://app.example.com"))(quikstop.RateLimitMiddleware(limiter)(mux))
 	srv := &http.Server{
-		Addr:    addr,
-		Handler: stack,
+		Addr:              addr,
+		Handler:           stack,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
-	quikstop.ListenAndServeGracefully(srv, 5*time.Second)
+	if err := quikstop.ListenAndServeGracefully(srv, 5*time.Second); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
@@ -58,15 +73,17 @@ func main() {
 ```
 github.com/v-e-r-n/quikstop
   ├── (root)      # Graceful HTTP server, env helpers & root re-exported aliases
+  ├── cache       # Pluggable key-value caching (MemoryCache with deep copy & Redis/Valkey)
   ├── core        # Global structured logger configuration used across all subpackages
-  ├── cors        # Configurable CORS middleware with standard API defaults
+  ├── cors        # Configurable CORS middleware with Vary: Origin & strict preflight handling
   ├── db          # SQLite / PostgreSQL dialect detection, WAL tuning, query rebinding & Goose migrations
-  ├── events      # Real-time Server-Sent Events (SSE) pub/sub, client tracking & targeted dispatching
-  ├── httputil    # Standard JSON response, error payload, and body decoding helpers
+  ├── events      # Real-time Server-Sent Events (SSE) pub/sub, bounded worker dispatcher & connection caps
+  ├── haiku       # Human-friendly non-cryptographic slug generator (e.g. "frosty-otter-2a3f")
+  ├── httputil    # Standard JSON response, error payload, and bounded body decoding helpers
   ├── jwt         # HS256 JWT generation, validation, and authentication middleware
-  ├── limiter     # In-memory token-bucket IP rate limiting middleware with proxy IP parsing
-  ├── mcfeely     # Transactional email delivery interface with Console and SMTP adapters
-  ├── otp         # Passwordless one-time passcode (OTP) generation, verification & HTTP handler
+  ├── limiter     # In-memory token-bucket IP rate limiting middleware with trusted-proxy IP parsing
+  ├── mcfeely     # Transactional email delivery interface with Console and TLS-enforced SMTP adapters
+  ├── otp         # Passwordless one-time passcode (OTP) generation, atomic verification & HTTP handler
   └── rbac        # Zero-allocation, thread-safe Role-Based Access Control with mandatory finalization
 ```
 
@@ -83,7 +100,9 @@ dbPath := quikstop.GetEnv("DATABASE_PATH", "data/app.db") // fallback default
 addr := quikstop.ResolveAddr("HOST", []string{"PORT", "HTTP_PORT"}, "8080")
 
 // 2. Graceful Shutdown Server
-quikstop.ListenAndServeGracefully(srv, 5*time.Second)
+if err := quikstop.ListenAndServeGracefully(srv, 5*time.Second); err != nil {
+	log.Fatal(err)
+}
 ```
 
 ---
@@ -111,10 +130,10 @@ row := database.QueryRowContext(ctx, query, email, orgID)
 
 ## 3. JWT Authentication (`quikstop.AuthMiddleware`)
 
-Generates, verifies, and extracts user/scope IDs from HS256 JWT tokens. The middleware automatically supports both standard `Authorization: Bearer <token>` headers and `?token=` query parameters (ideal for EventSource SSE / WebSocket transports).
+Generates, verifies, and extracts user/scope IDs from HS256 JWT tokens (minimum 32-byte secret required). By default, tokens are read strictly from `Authorization: Bearer <token>` headers; pass `quikstop.WithQueryToken()` to opt in to `?token=` for SSE EventSource / WebSocket endpoints.
 
 ```go
-secret := []byte("your-secret-key")
+secret := []byte("replace-with-32-byte-random-secret!!") // >= 32 bytes required
 
 // Issue a token
 tokenStr, err := quikstop.GenerateJWT(userID, secret, 24*time.Hour, "optional-org-id")
@@ -171,13 +190,17 @@ bus.Publish(quikstop.NewEvent(
 
 ## 5. Rate Limiting (`quikstop.NewLimiter`)
 
-Token-bucket IP rate limiter middleware with proxy-aware IP resolution (`CF-Connecting-IP`, `True-Client-IP`, `X-Forwarded-For`, `X-Real-IP`, and socket fallback) and periodic inactive IP cleanup.
+Token-bucket IP rate limiter middleware with trusted-proxy `X-Forwarded-For` parsing (and opt-in `WithHeader("CF-Connecting-IP")` / `WithHeader("X-Real-IP")`) and periodic inactive IP cleanup.
 
 ```go
 // 10 requests/second with a burst of 20
-rateLimiter := quikstop.NewLimiter(10.0, 20.0, quikstop.WithOnLimit(func(ip string, r *http.Request) {
-	log.Printf("Rate limit exceeded for IP %s on %s", ip, r.URL.Path)
-}))
+rateLimiter := quikstop.NewLimiter(10.0, 20.0,
+	quikstop.WithHeader("CF-Connecting-IP"),
+	quikstop.WithOnLimit(func(ip string, r *http.Request) {
+		log.Printf("Rate limit exceeded for IP %s on %s", ip, r.URL.Path)
+	}),
+)
+defer rateLimiter.Close()
 
 handler := quikstop.RateLimitMiddleware(rateLimiter)(mux)
 ```
@@ -254,7 +277,8 @@ func HandleUser(w http.ResponseWriter, r *http.Request) {
 
 	user, err := CreateUser(body)
 	if err != nil {
-		quikstop.Error(w, http.StatusInternalServerError, "database_error", err.Error())
+		quikstop.Logger().Error("Failed to create user", "error", err)
+		_ = quikstop.Error(w, http.StatusInternalServerError, "internal_error", "Failed to create user")
 		return
 	}
 

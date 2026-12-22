@@ -38,11 +38,17 @@ func NewSSEHandler(sm *StreamManager, cfg SSEConfig) http.HandlerFunc {
 		}
 
 		// Verify streaming support before registering connection or setting SSE headers
-		flusher, ok := w.(http.Flusher)
-		if !ok {
+		if _, ok := w.(http.Flusher); !ok {
 			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 			return
 		}
+
+		conn := sm.Connect(session)
+		if conn == nil {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		defer sm.Disconnect(conn.ID)
 
 		rc := http.NewResponseController(w)
 		writeChunk := func(format string, args ...any) error {
@@ -50,7 +56,9 @@ func NewSSEHandler(sm *StreamManager, cfg SSEConfig) http.HandlerFunc {
 			if _, err := fmt.Fprintf(w, format, args...); err != nil {
 				return err
 			}
-			flusher.Flush()
+			if err := rc.Flush(); err != nil {
+				return err
+			}
 			// Clear deadline while idle waiting for the next event or heartbeat so
 			// long-lived SSE streams are not terminated by a server-level WriteTimeout.
 			_ = rc.SetWriteDeadline(time.Time{})
@@ -62,9 +70,6 @@ func NewSSEHandler(sm *StreamManager, cfg SSEConfig) http.HandlerFunc {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no") // Disable buffering for Nginx if proxying
-
-		conn := sm.Connect(session)
-		defer sm.Disconnect(conn.ID)
 
 		// Send initial open event
 		if err := writeChunk("event: open\ndata: {\"status\":\"connected\",\"conn_id\":\"%s\"}\n\n", conn.ID); err != nil {

@@ -91,9 +91,11 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 						w.Header().Set("Access-Control-Allow-Origin", reqOrigin)
 						originAllowed = true
 					}
-				} else if len(cfg.AllowedOrigins) == 1 {
-					w.Header().Set("Access-Control-Allow-Origin", cfg.AllowedOrigins[0])
-					originAllowed = true
+				} else if len(allowedSet) == 1 {
+					for only := range allowedSet {
+						w.Header().Set("Access-Control-Allow-Origin", only)
+						originAllowed = true
+					}
 				}
 			}
 

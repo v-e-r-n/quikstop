@@ -227,5 +227,8 @@ func sendMailContext(ctx context.Context, addr, host, port string, auth smtp.Aut
 	if err := w.Close(); err != nil {
 		return err
 	}
-	return c.Quit()
+	// Message has already been accepted by the SMTP server; ignore transient QUIT errors
+	// so callers (e.g. OTP delivery) do not roll back an already-delivered email.
+	_ = c.Quit()
+	return nil
 }

@@ -115,8 +115,8 @@ func (b *postgresBinder) Rebind(query string) string {
 			continue
 		}
 
-		// 5. Dollar-quoted string ($$...$$ or $tag$...$tag$)
-		if ch == '$' {
+		// 5. Dollar-quoted string ($$...$$ or $tag$...$tag$, not inside an unquoted identifier)
+		if ch == '$' && (i == 0 || !isTagPart(query[i-1])) {
 			if tag, ok := parseDollarTag(query[i:]); ok {
 				start := i
 				i += len(tag)

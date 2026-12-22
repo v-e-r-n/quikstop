@@ -46,14 +46,24 @@ func extractClientIP(r *http.Request, trusted []netip.Prefix, headers []string) 
 	}
 
 	// 1. Check explicitly opted-in IP headers (e.g. WithHeader("CF-Connecting-IP")),
-	// reading from the last header value first so a proxy-appended header beats a spoofed first value.
+	// inspecting only the rightmost proxy-appended value and stopping if it is unparseable
+	// so we never fall through left into a client-spoofed header value.
 	for _, h := range headers {
 		vals := r.Header.Values(h)
-		for i := len(vals) - 1; i >= 0; i-- {
-			if addr, ok := parseAddr(vals[i]); ok {
-				return addr.String()
-			}
+		if len(vals) == 0 {
+			continue
 		}
+		last := strings.TrimSpace(vals[len(vals)-1])
+		if last == "" {
+			continue
+		}
+		parts := strings.Split(last, ",")
+		rightmost := strings.TrimSpace(parts[len(parts)-1])
+		if addr, ok := parseAddr(rightmost); ok {
+			return addr.String()
+		}
+		// Rightmost value was present but invalid; do not trust earlier values in this header.
+		break
 	}
 
 	// 2. Walk X-Forwarded-For right-to-left across all header lines, stripping
@@ -115,6 +125,10 @@ func parseTrustedProxies(cidrs []string) []netip.Prefix {
 			continue
 		}
 		if p, err := netip.ParsePrefix(s); err == nil {
+			// Reject wildcard prefixes (0.0.0.0/0, ::/0) that would trust the entire internet.
+			if p.Bits() == 0 {
+				continue
+			}
 			prefixes = append(prefixes, p)
 			continue
 		}
@@ -197,6 +211,9 @@ func FetchTrustedProxies(ctx context.Context, rawURL string) ([]string, error) {
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
+	}
+	if len(parseTrustedProxies(lines)) == 0 {
+		return nil, errors.New("limiter: trusted proxy list contained no valid non-wildcard CIDRs")
 	}
 	return lines, nil
 }

@@ -22,6 +22,8 @@ const (
 	defaultPGMaxIdleConns = 15
 	defaultPGMaxLifetime  = 30 * time.Minute
 	defaultPGMaxIdleTime  = 5 * time.Minute
+	defaultConnectTimeout = 15 * time.Second
+	defaultMigrateTimeout = 5 * time.Minute
 )
 
 // DB wraps standard library database/sql connection pool and embeds the Binder interface.
@@ -31,32 +33,51 @@ type DB struct {
 	dialect Dialect
 }
 
-// Connect opens a connection pool to the database. It automatically infers the database
-// dialect (PostgreSQL vs SQLite3) based on the schema prefix of the connection string.
-// It also sets up SQLite-specific performance tuning like WAL and foreign keys.
+// Connect opens a connection pool to the database using a bounded default timeout (15s).
 func Connect(connStr string) (*DB, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultConnectTimeout)
+	defer cancel()
+	return ConnectContext(ctx, connStr)
+}
+
+// ConnectContext opens a connection pool to the database, inferring PostgreSQL vs SQLite3
+// case-insensitively from the DSN scheme and applying SQLite PRAGMAs via DSN parameters so
+// they persist across connection recycling.
+func ConnectContext(ctx context.Context, connStr string) (*DB, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	trimmed := strings.TrimSpace(connStr)
+	lower := strings.ToLower(trimmed)
+
 	dialect := DialectSQLite3
-	dsn := connStr
+	dsn := trimmed
 
-	// Detect Postgres scheme
-	if strings.HasPrefix(connStr, "postgres://") || strings.HasPrefix(connStr, "postgresql://") {
+	switch {
+	case strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://"):
 		dialect = DialectPostgres
-		dsn = connStr // Postgres expects the full URL DSN
-
-		// Detect explicit SQLite scheme
-	} else if strings.HasPrefix(connStr, "sqlite://") {
+		dsn = trimmed
+	case strings.HasPrefix(lower, "sqlite://"):
 		dialect = DialectSQLite3
-		dsn = strings.TrimPrefix(connStr, "sqlite://")
-
-		// Fallback to SQLite by default (e.g. raw file path or ":memory:")
-	} else {
+		dsn = trimmed[len("sqlite://"):]
+	default:
 		dialect = DialectSQLite3
-		dsn = connStr
+		dsn = trimmed
 	}
 
 	driver := "sqlite"
 	if dialect == DialectPostgres {
 		driver = "pgx"
+	} else if dsn != "" && dsn != ":memory:" {
+		// Append SQLite PRAGMAs as DSN query parameters so every new/recycled connection
+		// automatically inherits foreign_keys and busy_timeout.
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		if !strings.Contains(strings.ToLower(dsn), "_pragma=") {
+			dsn = dsn + sep + "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		}
 	}
 
 	dbConn, err := sql.Open(driver, dsn)
@@ -73,7 +94,7 @@ func Connect(connStr string) (*DB, error) {
 		dbConn.SetConnMaxIdleTime(defaultPGMaxIdleTime)
 	}
 
-	if err := dbConn.Ping(); err != nil {
+	if err := dbConn.PingContext(ctx); err != nil {
 		dbConn.Close()
 		return nil, fmt.Errorf("failed to ping database: %w", err)
 	}
@@ -85,18 +106,15 @@ func Connect(connStr string) (*DB, error) {
 		dbConn.SetMaxOpenConns(1)
 		dbConn.SetMaxIdleConns(1)
 
-		// Enable Write-Ahead Logging (WAL) for high concurrency
-		if _, err := dbConn.Exec("PRAGMA journal_mode=WAL;"); err != nil {
+		if _, err := dbConn.ExecContext(ctx, "PRAGMA journal_mode=WAL;"); err != nil {
 			dbConn.Close()
 			return nil, fmt.Errorf("failed to configure SQLite journal_mode WAL: %w", err)
 		}
-		// Enforce Foreign Keys constraints
-		if _, err := dbConn.Exec("PRAGMA foreign_keys = ON;"); err != nil {
+		if _, err := dbConn.ExecContext(ctx, "PRAGMA foreign_keys = ON;"); err != nil {
 			dbConn.Close()
 			return nil, fmt.Errorf("failed to configure SQLite foreign_keys: %w", err)
 		}
-		// Wait up to 5s on lock contention instead of failing immediately with SQLITE_BUSY
-		if _, err := dbConn.Exec("PRAGMA busy_timeout = 5000;"); err != nil {
+		if _, err := dbConn.ExecContext(ctx, "PRAGMA busy_timeout = 5000;"); err != nil {
 			dbConn.Close()
 			return nil, fmt.Errorf("failed to configure SQLite busy_timeout: %w", err)
 		}
@@ -109,9 +127,19 @@ func Connect(connStr string) (*DB, error) {
 	}, nil
 }
 
-// Migrate runs database migrations using the provided embedded file system and target folder.
-// On PostgreSQL, a Goose session advisory lock serializes concurrent migrations across replicas.
+// Migrate runs database migrations using a bounded default timeout (5m).
 func (d *DB) Migrate(embedFS fs.FS, dir string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultMigrateTimeout)
+	defer cancel()
+	return d.MigrateContext(ctx, embedFS, dir)
+}
+
+// MigrateContext runs database migrations under ctx using the provided embedded FS and folder.
+// On PostgreSQL, a Goose session advisory lock serializes concurrent migrations across replicas.
+func (d *DB) MigrateContext(ctx context.Context, embedFS fs.FS, dir string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	migrationsFS := embedFS
 	if dir != "" && dir != "." {
 		sub, err := fs.Sub(embedFS, dir)
@@ -137,7 +165,7 @@ func (d *DB) Migrate(embedFS fs.FS, dir string) error {
 		return fmt.Errorf("failed to initialize goose migration provider: %w", err)
 	}
 
-	if _, err := provider.Up(context.Background()); err != nil {
+	if _, err := provider.Up(ctx); err != nil {
 		return fmt.Errorf("failed to run migrations: %w", err)
 	}
 

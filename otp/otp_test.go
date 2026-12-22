@@ -258,7 +258,7 @@ func TestKeeper_CooldownAndBoundedStore(t *testing.T) {
 	if err := keeper.Knock(ctx, "c@example.com"); err != nil {
 		t.Fatalf("expected 3rd recipient Knock to evict LRU and succeed, got %v", err)
 	}
-	if _, err := store.Get(ctx, "token:a@example.com"); !errors.Is(err, otp.ErrNotFound) {
+	if _, err := store.Get(ctx, "token:{a@example.com}"); !errors.Is(err, otp.ErrNotFound) {
 		t.Fatalf("expected LRU entry a@example.com to be evicted, got err=%v", err)
 	}
 
@@ -371,7 +371,7 @@ func TestKeeper_CodeHashedAtRest(t *testing.T) {
 		t.Fatalf("Knock: %v", err)
 	}
 
-	meta, err := store.Get(ctx, "token:"+recipient)
+	meta, err := store.Get(ctx, "token:{"+recipient+"}")
 	if err != nil {
 		t.Fatalf("store.Get: %v", err)
 	}
@@ -472,7 +472,7 @@ func TestKeeper_ControlKeyNamespaceIsolation(t *testing.T) {
 	if err := keeper.Knock(ctx, victim); !errors.Is(err, otp.ErrLockedOut) {
 		t.Fatalf("expected victim to remain locked out after prefix-collision attack, got %v", err)
 	}
-	if _, err := store.Get(ctx, "cooldown:"+victim); err != nil {
+	if _, err := store.Get(ctx, "cooldown:{"+victim+"}"); err != nil {
 		t.Fatalf("expected victim cooldown control key to remain intact, got %v", err)
 	}
 }

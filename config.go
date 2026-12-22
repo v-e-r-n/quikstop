@@ -2,6 +2,7 @@ package quikstop
 
 import (
 	"fmt"
+	"net"
 	"os"
 )
 
@@ -35,5 +36,5 @@ func ResolveAddr(hostEnv string, portEnvs []string, defaultPort string) string {
 	if port == "" {
 		port = defaultPort
 	}
-	return host + ":" + port
+	return net.JoinHostPort(host, port)
 }

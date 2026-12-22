@@ -2,6 +2,7 @@ package otp
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -19,6 +20,7 @@ var (
 	ErrInvalidCode        = errors.New("verification code is invalid")
 	ErrCooldownActive     = errors.New("otp request cooldown active")
 	ErrLockedOut          = errors.New("recipient temporarily locked out due to repeated failed attempts")
+	ErrInvalidRecipient   = errors.New("recipient is required")
 )
 
 const (
@@ -55,6 +57,9 @@ type Config struct {
 	LockoutWindow time.Duration
 	// Generator specifies a custom code generator. If nil, a cryptographically secure numeric generator is used.
 	Generator CodeGenerator
+	// HashSecret is an optional server-side HMAC-SHA256 pepper for hashing OTP codes at rest.
+	// Recommended in production so 6-digit codes cannot be brute-forced offline if the store is read.
+	HashSecret []byte
 }
 
 const keeperLockShards = 256
@@ -71,20 +76,32 @@ func normalizeRecipient(recipient string) string {
 	return strings.ToLower(strings.TrimSpace(recipient))
 }
 
+func hashTag(key string) string {
+	// Sanitize braces so Redis Cluster hash-tag extraction is deterministic.
+	clean := strings.NewReplacer("{", "", "}", "").Replace(key)
+	return "{" + clean + "}"
+}
+
 func tokenKey(key string) string {
-	return tokenKeyPrefix + key
+	return tokenKeyPrefix + hashTag(key)
 }
 
 func cooldownKey(key string) string {
-	return cooldownKeyPrefix + key
+	return cooldownKeyPrefix + hashTag(key)
 }
 
 func lockoutKey(key string) string {
-	return lockoutKeyPrefix + key
+	return lockoutKeyPrefix + hashTag(key)
 }
 
-func hashCode(key, code string) string {
-	sum := sha256.Sum256([]byte(key + "\x00" + code))
+func (k *Keeper) hashCode(key, code string) string {
+	payload := []byte(key + "\x00" + code)
+	if len(k.cfg.HashSecret) > 0 {
+		mac := hmac.New(sha256.New, k.cfg.HashSecret)
+		_, _ = mac.Write(payload)
+		return hex.EncodeToString(mac.Sum(nil))
+	}
+	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
 }
 
@@ -96,35 +113,40 @@ func (k *Keeper) lockFor(key string) *sync.Mutex {
 
 // New creates a new instance of Keeper.
 func New(store Store, deliverer Deliverer, cfg Config) *Keeper {
-	if cfg.CodeLength == 0 {
+	if cfg.CodeLength <= 0 {
 		cfg.CodeLength = 6
 	}
-	if cfg.TTL == 0 {
+	if cfg.TTL <= 0 {
 		cfg.TTL = 5 * time.Minute
 	}
-	if cfg.MaxRetries == 0 {
+	if cfg.MaxRetries <= 0 {
 		cfg.MaxRetries = 3
 	}
 	if cfg.Cooldown == 0 {
 		cfg.Cooldown = defaultKnockCooldown
 	}
-	if cfg.LockoutThreshold == 0 {
+	if cfg.LockoutThreshold <= 0 {
 		cfg.LockoutThreshold = cfg.MaxRetries
 	}
 	if cfg.LockoutBase == 0 {
 		cfg.LockoutBase = defaultLockoutBase
 	}
-	if cfg.LockoutMax == 0 {
+	if cfg.LockoutMax <= 0 {
 		cfg.LockoutMax = defaultLockoutMax
 	}
 	if cfg.LockoutMax < cfg.LockoutBase && cfg.LockoutBase > 0 {
 		cfg.LockoutMax = cfg.LockoutBase
 	}
-	if cfg.LockoutWindow == 0 {
+	if cfg.LockoutWindow <= 0 {
 		cfg.LockoutWindow = defaultLockoutWindow
 	}
 	if cfg.Generator == nil {
 		cfg.Generator = SecureNumericGenerator
+	}
+	if len(cfg.HashSecret) > 0 {
+		secretCopy := make([]byte, len(cfg.HashSecret))
+		copy(secretCopy, cfg.HashSecret)
+		cfg.HashSecret = secretCopy
 	}
 
 	return &Keeper{
@@ -156,9 +178,6 @@ func (k *Keeper) recordFailure(ctx context.Context, key string, now time.Time) e
 		return nil
 	}
 	lk := lockoutKey(key)
-	if ac, ok := k.store.(AtomicController); ok {
-		return ac.RecordFailure(ctx, lk, now, k.cfg.LockoutThreshold, k.cfg.MaxRetries, k.cfg.LockoutBase, k.cfg.LockoutMax, k.cfg.LockoutWindow)
-	}
 
 	meta, err := k.store.Get(ctx, lk)
 	if err != nil {
@@ -195,7 +214,10 @@ func (k *Keeper) recordFailure(ctx context.Context, key string, now time.Time) e
 // Knock generates a verification code, saves its hash to the store, and delivers the code.
 func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 	key := normalizeRecipient(recipient)
-	now := time.Now()
+	if key == "" {
+		return ErrInvalidRecipient
+	}
+	now := time.Now().Truncate(time.Millisecond)
 	tk := tokenKey(key)
 	ck := cooldownKey(key)
 	lk := ""
@@ -208,7 +230,7 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 		return err
 	}
 
-	hashed := hashCode(key, code)
+	hashed := k.hashCode(key, code)
 	meta := TokenMetadata{
 		Code:      hashed,
 		CreatedAt: now,
@@ -268,19 +290,30 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 	}
 
 	if err := k.deliverer.Deliver(ctx, recipient, code); err != nil {
-		// Roll back stored token and cooldown if delivery failed so the user is not blocked,
-		// but only if the store still holds the exact token we wrote.
-		mu := k.lockFor(key)
-		mu.Lock()
-		if cur, getErr := k.store.Get(ctx, tk); getErr == nil && cur.Code == hashed && cur.CreatedAt.Equal(now) {
-			_ = k.store.Delete(ctx, tk)
+		// Roll back stored token and cooldown using a detached short timeout so a cancelled
+		// request context does not leave an undelivered token/cooldown stuck.
+		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+
+		if ac, ok := k.store.(AtomicController); ok {
+			rbCK := ""
 			if k.cfg.Cooldown > 0 {
-				if cd, cdErr := k.store.Get(ctx, ck); cdErr == nil && cd.CreatedAt.Equal(now) {
-					_ = k.store.Delete(ctx, ck)
+				rbCK = ck
+			}
+			_ = ac.RollbackKnock(rbCtx, tk, rbCK, hashed, now)
+		} else {
+			mu := k.lockFor(key)
+			mu.Lock()
+			if cur, getErr := k.store.Get(rbCtx, tk); getErr == nil && cur.Code == hashed && cur.CreatedAt.Equal(now) {
+				_ = k.store.Delete(rbCtx, tk)
+				if k.cfg.Cooldown > 0 {
+					if cd, cdErr := k.store.Get(rbCtx, ck); cdErr == nil && cd.CreatedAt.Equal(now) {
+						_ = k.store.Delete(rbCtx, ck)
+					}
 				}
 			}
+			mu.Unlock()
 		}
-		mu.Unlock()
 		return err
 	}
 	return nil
@@ -288,17 +321,26 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 
 // Verify checks the provided code against the store, handles retry counts, tracks per-recipient
 // lockout backoff across resends, and cleans up on success.
-// If the underlying Store implements AtomicVerifier, verification is delegated directly without
-// acquiring an in-process shard mutex for the token check.
 func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (bool, error) {
 	key := normalizeRecipient(recipient)
-	now := time.Now()
+	if key == "" {
+		return false, ErrInvalidRecipient
+	}
+	now := time.Now().Truncate(time.Millisecond)
+	hashed := k.hashCode(key, code)
+	tk := tokenKey(key)
+	lk := ""
+	if k.cfg.LockoutBase > 0 {
+		lk = lockoutKey(key)
+	}
+
+	if ac, ok := k.store.(AtomicController); ok {
+		return ac.VerifyWithLockout(ctx, tk, lk, hashed, k.cfg.MaxRetries, now, k.cfg.LockoutThreshold, k.cfg.MaxRetries, k.cfg.LockoutBase, k.cfg.LockoutMax, k.cfg.LockoutWindow)
+	}
+
 	if err := k.checkLockout(ctx, key, now); err != nil {
 		return false, err
 	}
-
-	hashed := hashCode(key, code)
-	tk := tokenKey(key)
 
 	if av, ok := k.store.(AtomicVerifier); ok {
 		verified, err := av.VerifyAndConsume(ctx, tk, hashed, k.cfg.MaxRetries)
@@ -307,13 +349,12 @@ func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (boo
 			return true, nil
 		}
 		if errors.Is(err, ErrInvalidCode) || errors.Is(err, ErrMaxRetriesExceeded) {
-			if _, isAtomic := k.store.(AtomicController); isAtomic {
-				_ = k.recordFailure(ctx, key, time.Now())
-			} else {
-				mu := k.lockFor(key)
-				mu.Lock()
-				_ = k.recordFailure(ctx, key, time.Now())
-				mu.Unlock()
+			mu := k.lockFor(key)
+			mu.Lock()
+			recErr := k.recordFailure(ctx, key, time.Now())
+			mu.Unlock()
+			if recErr != nil {
+				return false, recErr
 			}
 		}
 		return verified, err
@@ -334,7 +375,9 @@ func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (boo
 
 	if meta.Attempts >= k.cfg.MaxRetries {
 		_ = k.store.Delete(ctx, tk)
-		k.recordFailure(ctx, key, time.Now())
+		if recErr := k.recordFailure(ctx, key, time.Now()); recErr != nil {
+			return false, recErr
+		}
 		return false, ErrMaxRetriesExceeded
 	}
 
@@ -351,7 +394,9 @@ func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (boo
 		return false, err
 	}
 	meta.Attempts++
-	k.recordFailure(ctx, key, time.Now())
+	if recErr := k.recordFailure(ctx, key, time.Now()); recErr != nil {
+		return false, recErr
+	}
 
 	if meta.Attempts >= k.cfg.MaxRetries {
 		_ = k.store.Delete(ctx, tk)

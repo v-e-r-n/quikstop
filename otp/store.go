@@ -52,10 +52,12 @@ type AtomicVerifier interface {
 }
 
 // AtomicController is an optional interface that Store implementations can implement to
-// atomically enforce multi-replica knock cooldown/lockout checks and cumulative failure backoff.
+// atomically enforce multi-replica knock cooldown/lockout checks, CAS rollback, and
+// combined verify-and-lockout accounting.
 type AtomicController interface {
 	AcquireKnock(ctx context.Context, tokenKey, cooldownKey, lockoutKey string, meta TokenMetadata, cooldown time.Duration, now time.Time) error
-	RecordFailure(ctx context.Context, lockoutKey string, now time.Time, threshold, step int, base, max, window time.Duration) error
+	RollbackKnock(ctx context.Context, tokenKey, cooldownKey, expectedCode string, expectedCreatedAt time.Time) error
+	VerifyWithLockout(ctx context.Context, tokenKey, lockoutKey, code string, maxRetries int, now time.Time, threshold, step int, base, maxBackoff, window time.Duration) (bool, error)
 }
 
 type memoryTokenEntry struct {
@@ -264,15 +266,76 @@ func (s *memoryStore) AcquireKnock(ctx context.Context, tk, ck, lk string, meta 
 	return nil
 }
 
-// RecordFailure atomically increments the recipient's cumulative failure counter and applies
-// exponential lockout backoff once attempts reach threshold.
-func (s *memoryStore) RecordFailure(ctx context.Context, lk string, now time.Time, threshold, step int, base, maxBackoff, window time.Duration) error {
-	if base <= 0 {
-		return nil
-	}
+// RollbackKnock atomically deletes tokenKey and cooldownKey only if they still match the
+// token written by the failed Knock call.
+func (s *memoryStore) RollbackKnock(ctx context.Context, tk, ck, expectedCode string, expectedCreatedAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if cur, err := s.tokens.get(tk); err == nil && cur.Code == expectedCode && cur.CreatedAt.Equal(expectedCreatedAt) {
+		s.tokens.del(tk)
+		if ck != "" {
+			if cd, cdErr := s.controls.get(ck); cdErr == nil && cd.CreatedAt.Equal(expectedCreatedAt) {
+				s.controls.del(ck)
+			}
+		}
+	}
+	return nil
+}
+
+// VerifyWithLockout atomically checks lockout, verifies the hashed code, clears lockout on
+// success, or increments cumulative failure backoff on mismatch/exhaustion.
+func (s *memoryStore) VerifyWithLockout(ctx context.Context, tk, lk, code string, maxRetries int, now time.Time, threshold, step int, base, maxBackoff, window time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if lk != "" && base > 0 {
+		if lockMeta, err := s.controls.get(lk); err == nil {
+			if !lockMeta.LockedUntil.IsZero() && now.Before(lockMeta.LockedUntil) {
+				return false, ErrLockedOut
+			}
+		}
+	}
+
+	entry, ok := s.tokens.entries[tk]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if now.After(entry.meta.ExpiresAt) {
+		s.tokens.lru.Remove(entry.lruElem)
+		delete(s.tokens.entries, tk)
+		return false, ErrExpired
+	}
+	if entry.meta.Attempts >= maxRetries {
+		s.tokens.lru.Remove(entry.lruElem)
+		delete(s.tokens.entries, tk)
+		s.recordFailureLocked(lk, now, threshold, step, base, maxBackoff, window)
+		return false, ErrMaxRetriesExceeded
+	}
+	if subtle.ConstantTimeCompare([]byte(entry.meta.Code), []byte(code)) == 1 {
+		s.tokens.lru.Remove(entry.lruElem)
+		delete(s.tokens.entries, tk)
+		if lk != "" {
+			s.controls.del(lk)
+		}
+		return true, nil
+	}
+
+	entry.meta.Attempts++
+	s.recordFailureLocked(lk, now, threshold, step, base, maxBackoff, window)
+	if entry.meta.Attempts >= maxRetries {
+		s.tokens.lru.Remove(entry.lruElem)
+		delete(s.tokens.entries, tk)
+		return false, ErrMaxRetriesExceeded
+	}
+	s.tokens.lru.MoveToFront(entry.lruElem)
+	return false, ErrInvalidCode
+}
+
+func (s *memoryStore) recordFailureLocked(lk string, now time.Time, threshold, step int, base, maxBackoff, window time.Duration) {
+	if lk == "" || base <= 0 {
+		return
+	}
 	meta, err := s.controls.get(lk)
 	if err != nil {
 		meta = TokenMetadata{CreatedAt: now}
@@ -299,5 +362,4 @@ func (s *memoryStore) RecordFailure(ctx context.Context, lk string, now time.Tim
 	}
 	meta.ExpiresAt = now.Add(ttl)
 	s.controls.set(lk, meta)
-	return nil
 }

@@ -33,10 +33,15 @@ func TestGenerateAndVerify(t *testing.T) {
 }
 
 func TestVerifyExpired(t *testing.T) {
-	token, err := jwt.Generate("user-123", testSecret, -1*time.Minute)
+	if _, err := jwt.Generate("user-123", testSecret, -1*time.Minute); err == nil {
+		t.Fatal("Expected Generate to reject negative TTL")
+	}
+
+	token, err := jwt.Generate("user-123", testSecret, 10*time.Millisecond)
 	if err != nil {
 		t.Fatalf("Generate failed: %v", err)
 	}
+	time.Sleep(25 * time.Millisecond)
 
 	_, err = jwt.Verify(token, testSecret)
 	if err == nil {

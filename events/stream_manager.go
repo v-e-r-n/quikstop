@@ -61,9 +61,18 @@ func NewStreamManager(opts ...StreamManagerOption) *StreamManager {
 }
 
 // Connect registers a new client session connection.
+// Returns nil if the global maxTotalConns limit has been reached (fail-closed).
 func (sm *StreamManager) Connect(session ClientSession) *Connection {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+
+	conns := sm.clientConnections[session.ClientID]
+	willEvictOwn := sm.maxConnsPerClient > 0 && len(conns) >= sm.maxConnsPerClient
+
+	// Fail closed when global connection cap is reached and this connect would increase total count.
+	if !willEvictOwn && sm.maxTotalConns > 0 && len(sm.connIndex) >= sm.maxTotalConns {
+		return nil
+	}
 
 	sm.nextSeq++
 	conn := &Connection{
@@ -73,14 +82,13 @@ func (sm *StreamManager) Connect(session ClientSession) *Connection {
 		seq:     sm.nextSeq,
 	}
 
-	conns, ok := sm.clientConnections[session.ClientID]
-	if !ok {
+	if conns == nil {
 		conns = make(map[string]*Connection)
 		sm.clientConnections[session.ClientID] = conns
 	}
 
-	// Enforce per-client connection cap by closing and evicting the oldest connection.
-	if sm.maxConnsPerClient > 0 && len(conns) >= sm.maxConnsPerClient {
+	// Enforce per-client connection cap by closing and evicting this client's oldest connection.
+	if willEvictOwn {
 		var oldest *Connection
 		for _, c := range conns {
 			if oldest == nil || c.seq < oldest.seq {
@@ -90,28 +98,6 @@ func (sm *StreamManager) Connect(session ClientSession) *Connection {
 		if oldest != nil {
 			sm.closeConn(oldest)
 			delete(conns, oldest.ID)
-			delete(sm.connIndex, oldest.ID)
-		}
-	}
-
-	// Enforce global connection cap by evicting the globally oldest connection.
-	if sm.maxTotalConns > 0 && len(sm.connIndex) >= sm.maxTotalConns {
-		var oldest *Connection
-		var oldestClientID string
-		for cid, cset := range sm.clientConnections {
-			for _, c := range cset {
-				if oldest == nil || c.seq < oldest.seq {
-					oldest = c
-					oldestClientID = cid
-				}
-			}
-		}
-		if oldest != nil {
-			sm.closeConn(oldest)
-			delete(sm.clientConnections[oldestClientID], oldest.ID)
-			if len(sm.clientConnections[oldestClientID]) == 0 {
-				delete(sm.clientConnections, oldestClientID)
-			}
 			delete(sm.connIndex, oldest.ID)
 		}
 	}

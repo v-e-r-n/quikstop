@@ -3,6 +3,7 @@ package limiter
 import (
 	"container/list"
 	"context"
+	"math"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -165,8 +166,11 @@ type Limiter struct {
 
 // New creates a new Limiter with the specified rate, burst, and options.
 func New(rate float64, burst float64, opts ...Option) *Limiter {
-	if rate < 0 {
+	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0 {
 		rate = 0
+	}
+	if math.IsNaN(burst) || math.IsInf(burst, 0) || burst < 0 {
+		burst = 0
 	}
 	l := &Limiter{
 		clients:         make(map[string]*clientState),

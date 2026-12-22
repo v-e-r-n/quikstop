@@ -110,21 +110,24 @@ func (c *MemoryCache) Set(ctx context.Context, key string, val any, ttl time.Dur
 		return ErrClosed
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	if ttl < 0 {
+		c.mu.Lock()
 		if existing, ok := c.entries[key]; ok {
 			c.lru.Remove(existing.lruElem)
 			delete(c.entries, key)
 		}
+		c.mu.Unlock()
 		return nil
 	}
 
+	// Snapshot/serialize outside the write lock to avoid blocking concurrent cache access.
 	stored, err := snapshotForMemory(val)
 	if err != nil {
 		return err
 	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
 
 	var expiresAt time.Time
 	if ttl > 0 {

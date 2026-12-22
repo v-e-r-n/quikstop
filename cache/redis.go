@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -19,12 +20,33 @@ type RedisCache struct {
 	client *redis.Client
 }
 
+func normalizeRedisURL(raw string) string {
+	switch {
+	case strings.HasPrefix(raw, "valkeys://"):
+		return "rediss://" + strings.TrimPrefix(raw, "valkeys://")
+	case strings.HasPrefix(raw, "valkey://"):
+		return "redis://" + strings.TrimPrefix(raw, "valkey://")
+	default:
+		return raw
+	}
+}
+
+func mapRedisErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, redis.ErrClosed) {
+		return ErrClosed
+	}
+	return err
+}
+
 func NewRedis(opts RedisOptions) (*RedisCache, error) {
 	if opts.URL == "" {
 		opts.URL = "redis://localhost:6379/0"
 	}
 
-	redisOpts, err := redis.ParseURL(opts.URL)
+	redisOpts, err := redis.ParseURL(normalizeRedisURL(opts.URL))
 	if err != nil {
 		return nil, fmt.Errorf("cache: invalid redis URL: %w", err)
 	}
@@ -47,7 +69,7 @@ func (r *RedisCache) Get(ctx context.Context, key string, dest any) error {
 		if errors.Is(err, redis.Nil) {
 			return ErrNotFound
 		}
-		return err
+		return mapRedisErr(err)
 	}
 
 	if dest == nil {
@@ -58,6 +80,10 @@ func (r *RedisCache) Get(ctx context.Context, key string, dest any) error {
 }
 
 func (r *RedisCache) Set(ctx context.Context, key string, val any, ttl time.Duration) error {
+	if ttl < 0 {
+		return mapRedisErr(r.client.Del(ctx, key).Err())
+	}
+
 	var data []byte
 	switch v := val.(type) {
 	case []byte:
@@ -72,11 +98,11 @@ func (r *RedisCache) Set(ctx context.Context, key string, val any, ttl time.Dura
 		}
 	}
 
-	return r.client.Set(ctx, key, data, ttl).Err()
+	return mapRedisErr(r.client.Set(ctx, key, data, ttl).Err())
 }
 
 func (r *RedisCache) Delete(ctx context.Context, key string) error {
-	return r.client.Del(ctx, key).Err()
+	return mapRedisErr(r.client.Del(ctx, key).Err())
 }
 
 func (r *RedisCache) Close() error {
