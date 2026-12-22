@@ -71,6 +71,10 @@ func normalizeRecipient(recipient string) string {
 	return strings.ToLower(strings.TrimSpace(recipient))
 }
 
+func tokenKey(key string) string {
+	return tokenKeyPrefix + key
+}
+
 func cooldownKey(key string) string {
 	return cooldownKeyPrefix + key
 }
@@ -195,7 +199,7 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 				return ErrCooldownActive
 			}
 		}
-		if existing, err := k.store.Get(ctx, key); err == nil {
+		if existing, err := k.store.Get(ctx, tokenKey(key)); err == nil {
 			if !existing.CreatedAt.IsZero() && now.Sub(existing.CreatedAt) < k.cfg.Cooldown {
 				mu.Unlock()
 				return ErrCooldownActive
@@ -217,7 +221,8 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 		Attempts:  0,
 	}
 
-	if err := k.store.Set(ctx, key, meta); err != nil {
+	tk := tokenKey(key)
+	if err := k.store.Set(ctx, tk, meta); err != nil {
 		mu.Unlock()
 		return err
 	}
@@ -233,8 +238,8 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 		// Roll back stored token and cooldown if delivery failed so the user is not blocked,
 		// but only if the store still holds the exact token we wrote.
 		mu.Lock()
-		if cur, getErr := k.store.Get(ctx, key); getErr == nil && cur.Code == hashed && cur.CreatedAt.Equal(now) {
-			_ = k.store.Delete(ctx, key)
+		if cur, getErr := k.store.Get(ctx, tk); getErr == nil && cur.Code == hashed && cur.CreatedAt.Equal(now) {
+			_ = k.store.Delete(ctx, tk)
 			if k.cfg.Cooldown > 0 {
 				if cd, cdErr := k.store.Get(ctx, cooldownKey(key)); cdErr == nil && cd.CreatedAt.Equal(now) {
 					_ = k.store.Delete(ctx, cooldownKey(key))
@@ -259,9 +264,10 @@ func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (boo
 	}
 
 	hashed := hashCode(key, code)
+	tk := tokenKey(key)
 
 	if av, ok := k.store.(AtomicVerifier); ok {
-		verified, err := av.VerifyAndConsume(ctx, key, hashed, k.cfg.MaxRetries)
+		verified, err := av.VerifyAndConsume(ctx, tk, hashed, k.cfg.MaxRetries)
 		if verified && err == nil {
 			_ = k.store.Delete(ctx, lockoutKey(key))
 			return true, nil
@@ -283,34 +289,34 @@ func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (boo
 		return false, err
 	}
 
-	meta, err := k.store.Get(ctx, key)
+	meta, err := k.store.Get(ctx, tk)
 	if err != nil {
 		return false, err
 	}
 
 	if meta.Attempts >= k.cfg.MaxRetries {
-		_ = k.store.Delete(ctx, key)
+		_ = k.store.Delete(ctx, tk)
 		k.recordFailure(ctx, key, time.Now())
 		return false, ErrMaxRetriesExceeded
 	}
 
 	// Compare hashed codes in constant time before incrementing attempts so the final allowed attempt can succeed.
 	if subtle.ConstantTimeCompare([]byte(meta.Code), []byte(hashed)) == 1 {
-		if err := k.store.Delete(ctx, key); err != nil {
+		if err := k.store.Delete(ctx, tk); err != nil {
 			return false, err
 		}
 		_ = k.store.Delete(ctx, lockoutKey(key))
 		return true, nil
 	}
 
-	if err := k.store.IncrementAttempts(ctx, key); err != nil {
+	if err := k.store.IncrementAttempts(ctx, tk); err != nil {
 		return false, err
 	}
 	meta.Attempts++
 	k.recordFailure(ctx, key, time.Now())
 
 	if meta.Attempts >= k.cfg.MaxRetries {
-		_ = k.store.Delete(ctx, key)
+		_ = k.store.Delete(ctx, tk)
 		return false, ErrMaxRetriesExceeded
 	}
 

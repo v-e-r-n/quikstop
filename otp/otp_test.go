@@ -258,7 +258,7 @@ func TestKeeper_CooldownAndBoundedStore(t *testing.T) {
 	if err := keeper.Knock(ctx, "c@example.com"); err != nil {
 		t.Fatalf("expected 3rd recipient Knock to evict LRU and succeed, got %v", err)
 	}
-	if _, err := store.Get(ctx, "a@example.com"); !errors.Is(err, otp.ErrNotFound) {
+	if _, err := store.Get(ctx, "token:a@example.com"); !errors.Is(err, otp.ErrNotFound) {
 		t.Fatalf("expected LRU entry a@example.com to be evicted, got err=%v", err)
 	}
 
@@ -371,7 +371,7 @@ func TestKeeper_CodeHashedAtRest(t *testing.T) {
 		t.Fatalf("Knock: %v", err)
 	}
 
-	meta, err := store.Get(ctx, recipient)
+	meta, err := store.Get(ctx, "token:"+recipient)
 	if err != nil {
 		t.Fatalf("store.Get: %v", err)
 	}
@@ -423,5 +423,56 @@ func TestHTTPHandler_LockedOutReturns429(t *testing.T) {
 	h.Verify(wVerify, httptest.NewRequest("POST", "/verify", strings.NewReader(`{"email":"lock@example.com","code":"123456"}`)))
 	if wVerify.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 on locked Verify, got %d", wVerify.Code)
+	}
+}
+
+type failingDeliverer struct {
+	failRecipient string
+}
+
+func (d *failingDeliverer) Deliver(ctx context.Context, recipient, code string) error {
+	if recipient == d.failRecipient {
+		return errors.New("delivery failed")
+	}
+	return nil
+}
+
+func TestKeeper_ControlKeyNamespaceIsolation(t *testing.T) {
+	store := otp.NewMemoryStore()
+	deliverer := &failingDeliverer{failRecipient: "lockout:victim@example.com"}
+	keeper := otp.New(store, deliverer, otp.Config{
+		CodeLength:       6,
+		TTL:              5 * time.Minute,
+		MaxRetries:       2,
+		Cooldown:         1 * time.Minute,
+		LockoutThreshold: 2,
+		LockoutBase:      1 * time.Minute,
+		LockoutMax:       5 * time.Minute,
+	})
+
+	ctx := context.Background()
+	victim := "victim@example.com"
+
+	// Lock out victim@example.com (also sets cooldown)
+	if err := keeper.Knock(ctx, victim); err != nil {
+		t.Fatalf("initial Knock: %v", err)
+	}
+	_, _ = keeper.Verify(ctx, victim, "000001")
+	_, _ = keeper.Verify(ctx, victim, "000002")
+
+	if err := keeper.Knock(ctx, victim); !errors.Is(err, otp.ErrLockedOut) {
+		t.Fatalf("expected victim to be locked out, got %v", err)
+	}
+
+	// Attacker tries to overwrite/delete victim's lockout and cooldown control keys via prefixed recipients.
+	_ = keeper.Knock(ctx, "lockout:"+victim)  // fails delivery -> triggers rollback delete on token:lockout:<victim>
+	_ = keeper.Knock(ctx, "cooldown:"+victim) // succeeds -> writes token:cooldown:<victim>
+
+	// Victim must still be locked out and cooldown key must remain intact.
+	if err := keeper.Knock(ctx, victim); !errors.Is(err, otp.ErrLockedOut) {
+		t.Fatalf("expected victim to remain locked out after prefix-collision attack, got %v", err)
+	}
+	if _, err := store.Get(ctx, "cooldown:"+victim); err != nil {
+		t.Fatalf("expected victim cooldown control key to remain intact, got %v", err)
 	}
 }

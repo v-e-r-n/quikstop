@@ -18,6 +18,7 @@ var (
 
 const (
 	defaultMaxTokens  = 100_000
+	tokenKeyPrefix    = "token:"
 	cooldownKeyPrefix = "cooldown:"
 	lockoutKeyPrefix  = "lockout:"
 )
