@@ -3,6 +3,7 @@ package rbac
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -151,6 +152,7 @@ func (rs *RoleSet) Finalize() *RoleSet {
 				cr.exact[p] = struct{}{}
 			}
 		}
+		slices.Sort(cr.allList)
 		rs.compiled[name] = cr
 	}
 

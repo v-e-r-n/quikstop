@@ -116,6 +116,10 @@ func (c *MemoryCache) Set(ctx context.Context, key string, val any, ttl time.Dur
 
 	if ttl < 0 {
 		c.mu.Lock()
+		if c.closed.Load() {
+			c.mu.Unlock()
+			return ErrClosed
+		}
 		if existing, ok := c.entries[key]; ok {
 			c.lru.Remove(existing.lruElem)
 			delete(c.entries, key)
@@ -185,9 +189,7 @@ func (c *MemoryCache) Delete(ctx context.Context, key string) error {
 }
 
 func (c *MemoryCache) Close() error {
-	if c.closed.Swap(true) {
-		return nil
-	}
+	c.closed.Store(true)
 	c.closeOnce.Do(func() {
 		close(c.stopSweeper)
 		<-c.sweeperDone

@@ -79,6 +79,7 @@ func (d *Dispatcher) Start(ctx context.Context) {
 			return
 		}
 		d.runCancel = runCancel
+		d.wg.Add(1)
 		d.cancelMu.Unlock()
 
 		d.subCh = d.bus.Subscribe()
@@ -98,7 +99,6 @@ func (d *Dispatcher) Start(ctx context.Context) {
 			}()
 		}
 
-		d.wg.Add(1)
 		go func() {
 			defer d.wg.Done()
 			defer runCancel()

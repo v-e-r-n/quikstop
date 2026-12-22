@@ -124,9 +124,10 @@ func (b *boundedLRU) del(key string) {
 
 // memoryStore is a thread-safe, bounded, O(1) LRU in-memory implementation of Store.
 type memoryStore struct {
-	mu       sync.Mutex
-	tokens   boundedLRU
-	controls boundedLRU
+	mu        sync.Mutex
+	tokens    boundedLRU
+	cooldowns boundedLRU
+	lockouts  boundedLRU
 }
 
 // NewMemoryStore creates a new bounded in-memory Store (default cap: 100,000 entries, LRU eviction).
@@ -140,14 +141,18 @@ func NewBoundedMemoryStore(maxTokens int) Store {
 		maxTokens = defaultMaxTokens
 	}
 	return &memoryStore{
-		tokens:   newBoundedLRU(maxTokens),
-		controls: newBoundedLRU(maxTokens * 2),
+		tokens:    newBoundedLRU(maxTokens),
+		cooldowns: newBoundedLRU(maxTokens),
+		lockouts:  newBoundedLRU(maxTokens),
 	}
 }
 
 func (s *memoryStore) bucketFor(key string) *boundedLRU {
-	if isControlKey(key) {
-		return &s.controls
+	if strings.HasPrefix(key, cooldownKeyPrefix) {
+		return &s.cooldowns
+	}
+	if strings.HasPrefix(key, lockoutKeyPrefix) {
+		return &s.lockouts
 	}
 	return &s.tokens
 }
@@ -236,7 +241,7 @@ func (s *memoryStore) AcquireKnock(ctx context.Context, tk, ck, lk string, meta 
 	defer s.mu.Unlock()
 
 	if lk != "" {
-		if lockMeta, err := s.controls.get(lk); err == nil {
+		if lockMeta, err := s.lockouts.get(lk); err == nil {
 			if !lockMeta.LockedUntil.IsZero() && now.Before(lockMeta.LockedUntil) {
 				return ErrLockedOut
 			}
@@ -244,7 +249,7 @@ func (s *memoryStore) AcquireKnock(ctx context.Context, tk, ck, lk string, meta 
 	}
 
 	if cooldown > 0 {
-		if cd, err := s.controls.get(ck); err == nil {
+		if cd, err := s.cooldowns.get(ck); err == nil {
 			if now.Before(cd.ExpiresAt) {
 				return ErrCooldownActive
 			}
@@ -258,7 +263,7 @@ func (s *memoryStore) AcquireKnock(ctx context.Context, tk, ck, lk string, meta 
 
 	s.tokens.set(tk, meta)
 	if cooldown > 0 {
-		s.controls.set(ck, TokenMetadata{
+		s.cooldowns.set(ck, TokenMetadata{
 			CreatedAt: now,
 			ExpiresAt: now.Add(cooldown),
 		})
@@ -275,8 +280,8 @@ func (s *memoryStore) RollbackKnock(ctx context.Context, tk, ck, expectedCode st
 	if cur, err := s.tokens.get(tk); err == nil && cur.Code == expectedCode && cur.CreatedAt.Equal(expectedCreatedAt) {
 		s.tokens.del(tk)
 		if ck != "" {
-			if cd, cdErr := s.controls.get(ck); cdErr == nil && cd.CreatedAt.Equal(expectedCreatedAt) {
-				s.controls.del(ck)
+			if cd, cdErr := s.cooldowns.get(ck); cdErr == nil && cd.CreatedAt.Equal(expectedCreatedAt) {
+				s.cooldowns.del(ck)
 			}
 		}
 	}
@@ -290,7 +295,7 @@ func (s *memoryStore) VerifyWithLockout(ctx context.Context, tk, lk, code string
 	defer s.mu.Unlock()
 
 	if lk != "" && base > 0 {
-		if lockMeta, err := s.controls.get(lk); err == nil {
+		if lockMeta, err := s.lockouts.get(lk); err == nil {
 			if !lockMeta.LockedUntil.IsZero() && now.Before(lockMeta.LockedUntil) {
 				return false, ErrLockedOut
 			}
@@ -316,7 +321,7 @@ func (s *memoryStore) VerifyWithLockout(ctx context.Context, tk, lk, code string
 		s.tokens.lru.Remove(entry.lruElem)
 		delete(s.tokens.entries, tk)
 		if lk != "" {
-			s.controls.del(lk)
+			s.lockouts.del(lk)
 		}
 		return true, nil
 	}
@@ -336,7 +341,7 @@ func (s *memoryStore) recordFailureLocked(lk string, now time.Time, threshold, s
 	if lk == "" || base <= 0 {
 		return
 	}
-	meta, err := s.controls.get(lk)
+	meta, err := s.lockouts.get(lk)
 	if err != nil {
 		meta = TokenMetadata{CreatedAt: now}
 	}
@@ -361,5 +366,5 @@ func (s *memoryStore) recordFailureLocked(lk string, now time.Time, threshold, s
 		}
 	}
 	meta.ExpiresAt = now.Add(ttl)
-	s.controls.set(lk, meta)
+	s.lockouts.set(lk, meta)
 }
