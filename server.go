@@ -16,6 +16,12 @@ import (
 // SIGINT/SIGTERM to safely flush connections before shutting down.
 // Returns any listen or graceful-shutdown error so callers can run deferred cleanups.
 func ListenAndServeGracefully(srv *http.Server, shutdownTimeout time.Duration) error {
+	if srv == nil {
+		return errors.New("quikstop: http.Server must not be nil")
+	}
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = 5 * time.Second
+	}
 	errCh := make(chan error, 1)
 	go func() {
 		core.Logger().Info("Server listening", "addr", srv.Addr)

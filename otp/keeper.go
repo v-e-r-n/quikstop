@@ -77,9 +77,8 @@ func normalizeRecipient(recipient string) string {
 }
 
 func hashTag(key string) string {
-	// Sanitize braces so Redis Cluster hash-tag extraction is deterministic.
-	clean := strings.NewReplacer("{", "", "}", "").Replace(key)
-	return "{" + clean + "}"
+	sum := sha256.Sum256([]byte(key))
+	return "{" + hex.EncodeToString(sum[:]) + "}"
 }
 
 func tokenKey(key string) string {
@@ -408,6 +407,9 @@ func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (boo
 
 // SecureNumericGenerator generates a cryptographically secure string of digits.
 func SecureNumericGenerator(length int) (string, error) {
+	if length <= 0 {
+		return "", errors.New("otp: code length must be positive")
+	}
 	const digits = "0123456789"
 	result := make([]byte, length)
 	for i := 0; i < length; i++ {

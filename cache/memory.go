@@ -85,6 +85,10 @@ func (c *MemoryCache) Get(ctx context.Context, key string, dest any) error {
 	}
 
 	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return ErrClosed
+	}
 	entry, ok := c.entries[key]
 	if !ok {
 		c.mu.Unlock()
@@ -128,6 +132,9 @@ func (c *MemoryCache) Set(ctx context.Context, key string, val any, ttl time.Dur
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return ErrClosed
+	}
 
 	var expiresAt time.Time
 	if ttl > 0 {
@@ -165,6 +172,10 @@ func (c *MemoryCache) Delete(ctx context.Context, key string) error {
 		return ErrClosed
 	}
 	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return ErrClosed
+	}
 	if existing, ok := c.entries[key]; ok {
 		c.lru.Remove(existing.lruElem)
 		delete(c.entries, key)

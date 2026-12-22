@@ -69,14 +69,25 @@ func ConnectContext(ctx context.Context, connStr string) (*DB, error) {
 	if dialect == DialectPostgres {
 		driver = "pgx"
 	} else if dsn != "" && dsn != ":memory:" {
-		// Append SQLite PRAGMAs as DSN query parameters so every new/recycled connection
-		// automatically inherits foreign_keys and busy_timeout.
-		sep := "?"
-		if strings.Contains(dsn, "?") {
-			sep = "&"
+		// Append each default SQLite PRAGMA individually unless already present in DSN so
+		// every new/recycled connection inherits foreign_keys, busy_timeout, and WAL.
+		lowerDSN := strings.ToLower(dsn)
+		var missing []string
+		if !strings.Contains(lowerDSN, "foreign_keys") {
+			missing = append(missing, "_pragma=foreign_keys(1)")
 		}
-		if !strings.Contains(strings.ToLower(dsn), "_pragma=") {
-			dsn = dsn + sep + "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		if !strings.Contains(lowerDSN, "busy_timeout") {
+			missing = append(missing, "_pragma=busy_timeout(5000)")
+		}
+		if !strings.Contains(lowerDSN, "journal_mode") {
+			missing = append(missing, "_pragma=journal_mode(WAL)")
+		}
+		if len(missing) > 0 {
+			sep := "?"
+			if strings.Contains(dsn, "?") {
+				sep = "&"
+			}
+			dsn = dsn + sep + strings.Join(missing, "&")
 		}
 	}
 

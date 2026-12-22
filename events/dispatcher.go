@@ -44,6 +44,9 @@ type Dispatcher struct {
 	resolveTimeout time.Duration
 	subCh          chan Event
 	stopCh         chan struct{}
+	cancelMu       sync.Mutex
+	runCancel      context.CancelFunc
+	stopped        bool
 	wg             sync.WaitGroup
 	startOnce      sync.Once
 	stopOnce       sync.Once
@@ -68,6 +71,16 @@ func NewDispatcher(bus *EventBus, sm *StreamManager, resolver RecipientResolver,
 // Start spawns the bounded event dispatch worker pool. Safe to call only once.
 func (d *Dispatcher) Start(ctx context.Context) {
 	d.startOnce.Do(func() {
+		runCtx, runCancel := context.WithCancel(ctx)
+		d.cancelMu.Lock()
+		if d.stopped {
+			d.cancelMu.Unlock()
+			runCancel()
+			return
+		}
+		d.runCancel = runCancel
+		d.cancelMu.Unlock()
+
 		d.subCh = d.bus.Subscribe()
 		workCh := make(chan Event, d.workers*4)
 
@@ -77,7 +90,10 @@ func (d *Dispatcher) Start(ctx context.Context) {
 			go func() {
 				defer workersWG.Done()
 				for ev := range workCh {
-					d.dispatchOne(ctx, ev)
+					if runCtx.Err() != nil {
+						return
+					}
+					d.dispatchOne(runCtx, ev)
 				}
 			}()
 		}
@@ -85,6 +101,7 @@ func (d *Dispatcher) Start(ctx context.Context) {
 		d.wg.Add(1)
 		go func() {
 			defer d.wg.Done()
+			defer runCancel()
 			defer workersWG.Wait()
 			defer close(workCh)
 			defer d.bus.Unsubscribe(d.subCh)
@@ -93,7 +110,7 @@ func (d *Dispatcher) Start(ctx context.Context) {
 				select {
 				case <-d.stopCh:
 					return
-				case <-ctx.Done():
+				case <-runCtx.Done():
 					return
 				case ev, ok := <-d.subCh:
 					if !ok {
@@ -103,7 +120,7 @@ func (d *Dispatcher) Start(ctx context.Context) {
 					case workCh <- ev:
 					case <-d.stopCh:
 						return
-					case <-ctx.Done():
+					case <-runCtx.Done():
 						return
 					}
 				}
@@ -148,9 +165,16 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, ev Event) {
 	}
 }
 
-// Stop gracefully shuts down the dispatcher loop and waits for in-flight workers.
+// Stop gracefully shuts down the dispatcher loop, cancelling in-flight resolvers and waiting for workers.
 func (d *Dispatcher) Stop() {
 	d.stopOnce.Do(func() {
+		d.cancelMu.Lock()
+		d.stopped = true
+		cancel := d.runCancel
+		d.cancelMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		close(d.stopCh)
 		d.wg.Wait()
 	})

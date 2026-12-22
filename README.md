@@ -10,7 +10,7 @@ Every building block is re-exported at the root of `quikstop`. You only need to 
 package main
 
 import (
-	"context"
+	"log"
 	"net/http"
 	"time"
 

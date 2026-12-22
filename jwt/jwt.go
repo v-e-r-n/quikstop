@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/v-e-r-n/quikstop/core"
 )
 
 type ContextKey string
@@ -143,10 +144,10 @@ func VerifyRefreshToken(tokenStr string, secret []byte) (string, error) {
 		if errors.Is(err, ErrWeakSecret) {
 			return "", ErrWeakSecret
 		}
-		return "", errors.New("invalid refresh token")
+		return "", fmt.Errorf("invalid refresh token: %w", ErrInvalidToken)
 	}
 	if claims.TokenType != "refresh" {
-		return "", errors.New("not a refresh token")
+		return "", fmt.Errorf("not a refresh token: %w", ErrInvalidToken)
 	}
 	return claims.UserID, nil
 }
@@ -198,6 +199,14 @@ func Middleware(secret []byte, opts ...MiddlewareOption) func(http.Handler) http
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	secretCopy := make([]byte, len(secret))
+	copy(secretCopy, secret)
+	if len(secretCopy) < MinSecretLength {
+		core.Logger().Warn("jwt.Middleware initialized with secret shorter than MinSecretLength; all requests will be rejected",
+			"component", "jwt",
+			"min_bytes", MinSecretLength,
+		)
+	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -223,7 +232,7 @@ func Middleware(secret []byte, opts ...MiddlewareOption) func(http.Handler) http
 				return
 			}
 
-			claims, err := Verify(tokenStr, secret)
+			claims, err := Verify(tokenStr, secretCopy)
 			if err != nil {
 				w.Header().Set("WWW-Authenticate", "Bearer")
 				http.Error(w, "unauthorized", http.StatusUnauthorized)

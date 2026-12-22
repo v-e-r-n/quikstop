@@ -2,6 +2,7 @@ package limiter
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -62,8 +63,8 @@ func extractClientIP(r *http.Request, trusted []netip.Prefix, headers []string) 
 		if addr, ok := parseAddr(rightmost); ok {
 			return addr.String()
 		}
-		// Rightmost value was present but invalid; do not trust earlier values in this header.
-		break
+		// Rightmost value was present but invalid; do not trust earlier values or fall through to XFF.
+		return peerAddr.String()
 	}
 
 	// 2. Walk X-Forwarded-For right-to-left across all header lines, stripping
@@ -200,8 +201,16 @@ func FetchTrustedProxies(ctx context.Context, rawURL string) ([]string, error) {
 		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
 
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTrustedProxyListBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxTrustedProxyListBytes {
+		return nil, errors.New("limiter: trusted proxy list exceeds maximum allowed size")
+	}
+
 	var lines []string
-	scanner := bufio.NewScanner(io.LimitReader(resp.Body, maxTrustedProxyListBytes))
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {

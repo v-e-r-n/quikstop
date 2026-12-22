@@ -72,3 +72,30 @@ func TestStreamManager_GlobalMaxTotalConnsFailsClosed(t *testing.T) {
 		t.Fatal("expected client-1 to remain connected and receive broadcasts")
 	}
 }
+
+func TestDispatcher_StopCancelsInFlightResolversPromptly(t *testing.T) {
+	bus := NewEventBus()
+	sm := NewStreamManager()
+	d := NewDispatcher(bus, sm, &slowOrFastResolver{},
+		WithDispatcherWorkers(2),
+		WithResolveTimeout(5*time.Second),
+	)
+	d.Start(context.Background())
+
+	bus.Publish(Event{Type: "slow"})
+	time.Sleep(20 * time.Millisecond)
+
+	start := time.Now()
+	d.Stop()
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("expected Stop() to cancel in-flight resolvers promptly, took %v", elapsed)
+	}
+}
+
+func TestFormatSSEDataFrame_PreventsMultilineInjection(t *testing.T) {
+	got := formatSSEDataFrame([]byte("line1\nevent: evil\r\nid: 99\rline4"))
+	want := "data: line1\ndata: event: evil\ndata: id: 99\ndata: line4\n\n"
+	if got != want {
+		t.Fatalf("unexpected SSE frame:\ngot:  %q\nwant: %q", got, want)
+	}
+}

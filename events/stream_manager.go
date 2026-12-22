@@ -26,7 +26,7 @@ func WithMaxConnsPerClient(max int) StreamManagerOption {
 }
 
 // WithMaxTotalConns sets the global maximum concurrent SSE connections across all clients.
-// When exceeded, the globally oldest connection is closed and evicted.
+// When exceeded, new connections fail closed (Connect returns nil; NewSSEHandler returns 503).
 // Defaults to 10,000.
 func WithMaxTotalConns(max int) StreamManagerOption {
 	return func(sm *StreamManager) {

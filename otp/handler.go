@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 )
 
 // SuccessCallback is triggered when a code is successfully verified.
@@ -53,12 +54,12 @@ func (h *Handler) Knock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	recipient := req.Recipient
+	recipient := strings.TrimSpace(req.Recipient)
 	if recipient == "" {
-		recipient = req.Email
+		recipient = strings.TrimSpace(req.Email)
 	}
 	if recipient == "" {
-		recipient = req.Phone
+		recipient = strings.TrimSpace(req.Phone)
 	}
 
 	if recipient == "" {
@@ -67,6 +68,10 @@ func (h *Handler) Knock(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.keeper.Knock(r.Context(), recipient); err != nil {
+		if errors.Is(err, ErrInvalidRecipient) {
+			h.writeError(w, "recipient is required", http.StatusBadRequest)
+			return
+		}
 		if errors.Is(err, ErrLockedOut) {
 			h.writeError(w, "locked_out", http.StatusTooManyRequests)
 			return
@@ -98,21 +103,25 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	recipient := req.Recipient
+	recipient := strings.TrimSpace(req.Recipient)
 	if recipient == "" {
-		recipient = req.Email
+		recipient = strings.TrimSpace(req.Email)
 	}
 	if recipient == "" {
-		recipient = req.Phone
+		recipient = strings.TrimSpace(req.Phone)
 	}
 
-	if recipient == "" || req.Code == "" {
+	if recipient == "" || strings.TrimSpace(req.Code) == "" {
 		h.writeError(w, "recipient and code are required", http.StatusBadRequest)
 		return
 	}
 
 	ok, err := h.keeper.Verify(r.Context(), recipient, req.Code)
 	if err != nil {
+		if errors.Is(err, ErrInvalidRecipient) {
+			h.writeError(w, "recipient and code are required", http.StatusBadRequest)
+			return
+		}
 		if errors.Is(err, ErrLockedOut) {
 			h.writeError(w, "locked_out", http.StatusTooManyRequests)
 			return

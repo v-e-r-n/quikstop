@@ -3,8 +3,27 @@ package events
 import (
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
+
+// formatSSEDataFrame formats an arbitrary payload as a valid SSE data frame,
+// normalizing CRLF/CR to LF and prefixing every line with "data: " to prevent
+// multi-line SSE field injection (event:, id:, retry:).
+func formatSSEDataFrame(data []byte) string {
+	s := strings.ReplaceAll(string(data), "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	lines := strings.Split(s, "\n")
+	var sb strings.Builder
+	sb.Grow(len(s) + len(lines)*6 + 2)
+	for _, line := range lines {
+		sb.WriteString("data: ")
+		sb.WriteString(line)
+		sb.WriteByte('\n')
+	}
+	sb.WriteByte('\n')
+	return sb.String()
+}
 
 const defaultSSEWriteTimeout = 10 * time.Second
 
@@ -91,7 +110,7 @@ func NewSSEHandler(sm *StreamManager, cfg SSEConfig) http.HandlerFunc {
 				if !ok {
 					return
 				}
-				if err := writeChunk("data: %s\n\n", data); err != nil {
+				if err := writeChunk("%s", formatSSEDataFrame(data)); err != nil {
 					return
 				}
 			}
