@@ -36,10 +36,16 @@ func TestRebind(t *testing.T) {
 			expected: `SELECT * FROM users WHERE name = "what?" AND email = $1`,
 		},
 		{
-			name:     "Postgres ignore escaped single quotes",
+			name:     "Postgres ignore escaped single quotes in E-string",
 			dialect:  DialectPostgres,
-			query:    "SELECT * FROM users WHERE name = 'escaped \\' quote?' AND id = ?",
-			expected: "SELECT * FROM users WHERE name = 'escaped \\' quote?' AND id = $1",
+			query:    "SELECT * FROM users WHERE name = E'escaped \\' quote?' AND id = ?",
+			expected: "SELECT * FROM users WHERE name = E'escaped \\' quote?' AND id = $1",
+		},
+		{
+			name:     "Postgres standard conforming trailing backslash in single-quoted string",
+			dialect:  DialectPostgres,
+			query:    `SELECT * FROM files WHERE path = 'C:\' AND id = ?`,
+			expected: `SELECT * FROM files WHERE path = 'C:\' AND id = $1`,
 		},
 		{
 			name:     "Postgres ignore line comments and block comments",

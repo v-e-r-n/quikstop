@@ -1,6 +1,8 @@
 package limiter_test
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -320,21 +322,19 @@ func TestGetClientIP_TrustedProxiesAndHeaders(t *testing.T) {
 		}
 	})
 
-	t.Run("WithTrustedProxiesFrom loads and merges IPv4 and IPv6 CIDR lists", func(t *testing.T) {
+	t.Run("WithTrustedProxiesFrom rejects plaintext HTTP and applies fallback CIDRs", func(t *testing.T) {
 		v4Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte("# Cloudflare IPv4 sample\n173.245.48.0/20\n\n103.21.244.0/22\n"))
+			_, _ = w.Write([]byte("173.245.48.0/20\n"))
 		}))
 		defer v4Srv.Close()
 
-		v6Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = w.Write([]byte("2400:cb00::/32\n2606:4700::/32\n"))
-		}))
-		defer v6Srv.Close()
+		if _, err := limiter.FetchTrustedProxies(context.Background(), v4Srv.URL); !errors.Is(err, limiter.ErrInsecureProxyListURL) {
+			t.Fatalf("expected ErrInsecureProxyListURL for http:// URL, got %v", err)
+		}
 
 		var seen []string
 		lim := limiter.New(0.01, 1,
-			limiter.WithTrustedProxiesFrom(v4Srv.URL),
-			limiter.WithTrustedProxiesFrom(v6Srv.URL),
+			limiter.WithTrustedProxiesFrom(v4Srv.URL, "173.245.48.0/20", "2606:4700::/32"),
 			limiter.WithHeader("CF-Connecting-IP"),
 			limiter.WithOnLimit(func(ip string, r *http.Request) {
 				seen = append(seen, ip)
@@ -345,14 +345,14 @@ func TestGetClientIP_TrustedProxiesAndHeaders(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		}))
 
-		// 1. Request from fetched IPv4 CIDR -> trusts CF-Connecting-IP
+		// 1. Request from fallback IPv4 CIDR -> trusts CF-Connecting-IP
 		reqV4 := httptest.NewRequest("GET", "/", nil)
 		reqV4.RemoteAddr = "173.245.48.10:443"
 		reqV4.Header.Set("CF-Connecting-IP", "198.51.100.11")
 		mw.ServeHTTP(httptest.NewRecorder(), reqV4)
 		mw.ServeHTTP(httptest.NewRecorder(), reqV4)
 
-		// 2. Request from fetched IPv6 CIDR -> trusts CF-Connecting-IP
+		// 2. Request from fallback IPv6 CIDR -> trusts CF-Connecting-IP
 		reqV6 := httptest.NewRequest("GET", "/", nil)
 		reqV6.RemoteAddr = "[2606:4700::1]:443"
 		reqV6.Header.Set("CF-Connecting-IP", "198.51.100.22")

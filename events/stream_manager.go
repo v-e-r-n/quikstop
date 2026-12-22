@@ -6,7 +6,10 @@ import (
 	"github.com/google/uuid"
 )
 
-const defaultMaxConnsPerClient = 16
+const (
+	defaultMaxConnsPerClient = 16
+	defaultMaxTotalConns     = 10_000
+)
 
 // StreamManagerOption configures a StreamManager.
 type StreamManagerOption func(*StreamManager)
@@ -22,6 +25,17 @@ func WithMaxConnsPerClient(max int) StreamManagerOption {
 	}
 }
 
+// WithMaxTotalConns sets the global maximum concurrent SSE connections across all clients.
+// When exceeded, the globally oldest connection is closed and evicted.
+// Defaults to 10,000.
+func WithMaxTotalConns(max int) StreamManagerOption {
+	return func(sm *StreamManager) {
+		if max > 0 {
+			sm.maxTotalConns = max
+		}
+	}
+}
+
 // StreamManager manages client connections and broadcasting.
 type StreamManager struct {
 	mu                sync.RWMutex
@@ -29,6 +43,7 @@ type StreamManager struct {
 	connIndex         map[string]string                 // connID -> clientID (O(1) Disconnect)
 	nextSeq           uint64
 	maxConnsPerClient int
+	maxTotalConns     int
 }
 
 // NewStreamManager creates a new StreamManager.
@@ -37,6 +52,7 @@ func NewStreamManager(opts ...StreamManagerOption) *StreamManager {
 		clientConnections: make(map[string]map[string]*Connection),
 		connIndex:         make(map[string]string),
 		maxConnsPerClient: defaultMaxConnsPerClient,
+		maxTotalConns:     defaultMaxTotalConns,
 	}
 	for _, opt := range opts {
 		opt(sm)
@@ -74,6 +90,28 @@ func (sm *StreamManager) Connect(session ClientSession) *Connection {
 		if oldest != nil {
 			sm.closeConn(oldest)
 			delete(conns, oldest.ID)
+			delete(sm.connIndex, oldest.ID)
+		}
+	}
+
+	// Enforce global connection cap by evicting the globally oldest connection.
+	if sm.maxTotalConns > 0 && len(sm.connIndex) >= sm.maxTotalConns {
+		var oldest *Connection
+		var oldestClientID string
+		for cid, cset := range sm.clientConnections {
+			for _, c := range cset {
+				if oldest == nil || c.seq < oldest.seq {
+					oldest = c
+					oldestClientID = cid
+				}
+			}
+		}
+		if oldest != nil {
+			sm.closeConn(oldest)
+			delete(sm.clientConnections[oldestClientID], oldest.ID)
+			if len(sm.clientConnections[oldestClientID]) == 0 {
+				delete(sm.clientConnections, oldestClientID)
+			}
 			delete(sm.connIndex, oldest.ID)
 		}
 	}

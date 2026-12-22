@@ -2,11 +2,14 @@ package limiter
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -134,12 +137,45 @@ func isTrustedProxy(addr netip.Addr, trusted []netip.Prefix) bool {
 
 const maxTrustedProxyListBytes = 1 << 20 // 1 MiB
 
+// ErrInsecureProxyListURL is returned when a trusted proxy list URL does not use HTTPS
+// (including across HTTP redirects).
+var ErrInsecureProxyListURL = errors.New("limiter: trusted proxy list URL must use https")
+
 var trustedProxyHTTPClient = &http.Client{
 	Timeout: 10 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("limiter: too many redirects while fetching trusted proxy list")
+		}
+		if !strings.EqualFold(req.URL.Scheme, "https") {
+			return ErrInsecureProxyListURL
+		}
+		return nil
+	},
 }
 
-func fetchTrustedProxies(url string) ([]netip.Prefix, error) {
-	resp, err := trustedProxyHTTPClient.Get(url)
+// FetchTrustedProxies retrieves a newline-delimited list of CIDRs or IP addresses from
+// an HTTPS URL using the provided context. Blank lines and '#' comments are ignored.
+// Callers needing strict startup error handling should call FetchTrustedProxies and pass
+// the returned CIDRs to WithTrustedProxies.
+func FetchTrustedProxies(ctx context.Context, rawURL string) ([]string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("limiter: invalid trusted proxy list URL: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return nil, ErrInsecureProxyListURL
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := trustedProxyHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -160,6 +196,14 @@ func fetchTrustedProxies(url string) ([]netip.Prefix, error) {
 		lines = append(lines, line)
 	}
 	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return lines, nil
+}
+
+func fetchTrustedProxies(ctx context.Context, rawURL string) ([]netip.Prefix, error) {
+	lines, err := FetchTrustedProxies(ctx, rawURL)
+	if err != nil {
 		return nil, err
 	}
 	return parseTrustedProxies(lines), nil

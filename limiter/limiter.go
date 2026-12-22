@@ -2,12 +2,14 @@ package limiter
 
 import (
 	"container/list"
-	"log"
+	"context"
 	"net/http"
 	"net/netip"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/v-e-r-n/quikstop/core"
 )
 
 const (
@@ -96,15 +98,27 @@ func WithoutTrustedProxies() Option {
 }
 
 // WithTrustedProxiesFrom fetches a newline-delimited list of CIDRs or IP addresses
-// from url (for example, "https://www.cloudflare.com/ips-v4") and appends them to
+// from an HTTPS url (for example, "https://www.cloudflare.com/ips-v4") and appends them to
 // the limiter's trusted proxy set. Blank lines and '#' comments are ignored.
-// May be called multiple times (e.g. for IPv4 and IPv6 lists). Call WithoutTrustedProxies()
-// beforehand if you want to clear the default private/loopback proxy CIDRs first.
-func WithTrustedProxiesFrom(url string) Option {
+// Optional fallbackCIDRs are appended if the remote fetch fails. For explicit error handling
+// and context control, prefer FetchTrustedProxies + WithTrustedProxies.
+func WithTrustedProxiesFrom(url string, fallbackCIDRs ...string) Option {
 	return func(l *Limiter) {
-		prefixes, err := fetchTrustedProxies(url)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		prefixes, err := fetchTrustedProxies(ctx, url)
 		if err != nil {
-			log.Printf("quikstop/limiter: failed to load trusted proxies from %s: %v", url, err)
+			core.Logger().Warn("Failed to load trusted proxies from remote URL",
+				"component", "limiter",
+				"url", url,
+				"error", err,
+				"fallback_count", len(fallbackCIDRs),
+			)
+			if len(fallbackCIDRs) > 0 {
+				fb := parseTrustedProxies(fallbackCIDRs)
+				l.trustedProxies = append(l.trustedProxies[:len(l.trustedProxies):len(l.trustedProxies)], fb...)
+			}
 			return
 		}
 		l.trustedProxies = append(l.trustedProxies[:len(l.trustedProxies):len(l.trustedProxies)], prefixes...)

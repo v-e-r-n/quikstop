@@ -191,3 +191,15 @@ func TestSmtpMcFeely_NormalizesBodyCRLF(t *testing.T) {
 		t.Fatalf("found bare CR or LF in wire payload: %q", got)
 	}
 }
+
+func TestSmtpMcFeely_RejectsMissingAuthWhenCredentialsConfigured(t *testing.T) {
+	addr, _, closeFn := startMockPlainSMTP(t)
+	defer closeFn()
+
+	host, port, _ := net.SplitHostPort(addr)
+	client := NewSmtpMcFeely(host, port, "smtp-user", "smtp-pass", "no-reply@vern.ai")
+	err := client.Send(context.Background(), "user@example.com", "Test", "Body")
+	if !errors.Is(err, ErrAuthUnsupported) {
+		t.Fatalf("expected ErrAuthUnsupported when credentials are set and server omits AUTH, got %v", err)
+	}
+}

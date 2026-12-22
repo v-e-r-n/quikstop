@@ -25,6 +25,9 @@ var ErrInvalidAddress = errors.New("mcfeely: invalid email address")
 // ErrTLSRequired is returned when a non-loopback SMTP server does not support TLS/STARTTLS.
 var ErrTLSRequired = errors.New("mcfeely: SMTP server does not support STARTTLS")
 
+// ErrAuthUnsupported is returned when SMTP credentials are configured but the server does not advertise AUTH.
+var ErrAuthUnsupported = errors.New("mcfeely: SMTP server does not advertise AUTH")
+
 func isLoopbackHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	if h == "localhost" {
@@ -197,10 +200,12 @@ func sendMailContext(ctx context.Context, addr, host, port string, auth smtp.Aut
 		return ErrTLSRequired
 	}
 	if auth != nil {
-		if ok, _ := c.Extension("AUTH"); ok {
-			if err := c.Auth(auth); err != nil {
-				return err
-			}
+		ok, _ := c.Extension("AUTH")
+		if !ok {
+			return ErrAuthUnsupported
+		}
+		if err := c.Auth(auth); err != nil {
+			return err
 		}
 	}
 	if err := c.Mail(from); err != nil {

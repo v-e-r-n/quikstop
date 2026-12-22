@@ -72,12 +72,13 @@ func (b *postgresBinder) Rebind(query string) string {
 			continue
 		}
 
-		// 3. Single-quoted string ('...', handles '' and \' / \\)
+		// 3. Single-quoted string ('...', handles '' always; \' / \\ only in E'...' / e'...' escape strings)
 		if ch == '\'' {
+			isEscapeString := i > 0 && (query[i-1] == 'E' || query[i-1] == 'e') && (i == 1 || !isTagPart(query[i-2]))
 			start := i
 			i++
 			for i < n {
-				if query[i] == '\\' && i+1 < n && (query[i+1] == '\'' || query[i+1] == '\\') {
+				if isEscapeString && query[i] == '\\' && i+1 < n {
 					i += 2
 					continue
 				}

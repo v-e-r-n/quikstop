@@ -194,3 +194,55 @@ func TestMemoryCache_MaxEntriesLRUEviction(t *testing.T) {
 		t.Fatalf("expected c to be cached, got %q (%v)", v, err)
 	}
 }
+
+func TestMemoryCache_NoReferenceAliasing(t *testing.T) {
+	ctx := context.Background()
+	c := NewMemory()
+	defer c.Close()
+
+	// 1. Slice mutation after Set and after Get must not corrupt cached value
+	origBytes := []byte("secret-bytes")
+	if err := c.Set(ctx, "bytes", origBytes, time.Minute); err != nil {
+		t.Fatalf("Set bytes: %v", err)
+	}
+	origBytes[0] = 'X'
+
+	var got1, got2 []byte
+	if err := c.Get(ctx, "bytes", &got1); err != nil {
+		t.Fatalf("Get bytes 1: %v", err)
+	}
+	if string(got1) != "secret-bytes" {
+		t.Fatalf("caller mutation after Set leaked into cache: got %q", got1)
+	}
+	got1[0] = 'Y'
+
+	if err := c.Get(ctx, "bytes", &got2); err != nil {
+		t.Fatalf("Get bytes 2: %v", err)
+	}
+	if string(got2) != "secret-bytes" {
+		t.Fatalf("caller mutation after Get leaked into cache: got %q", got2)
+	}
+
+	// 2. Map mutation after Set and after Get must not corrupt cached value
+	origMap := map[string]string{"role": "viewer"}
+	if err := c.Set(ctx, "map", origMap, time.Minute); err != nil {
+		t.Fatalf("Set map: %v", err)
+	}
+	origMap["role"] = "admin"
+
+	var m1, m2 map[string]string
+	if err := c.Get(ctx, "map", &m1); err != nil {
+		t.Fatalf("Get map 1: %v", err)
+	}
+	if m1["role"] != "viewer" {
+		t.Fatalf("map mutation after Set leaked into cache: %+v", m1)
+	}
+	m1["role"] = "root"
+
+	if err := c.Get(ctx, "map", &m2); err != nil {
+		t.Fatalf("Get map 2: %v", err)
+	}
+	if m2["role"] != "viewer" {
+		t.Fatalf("map mutation after Get leaked into cache: %+v", m2)
+	}
+}

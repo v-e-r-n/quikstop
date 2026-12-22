@@ -138,21 +138,33 @@ func (k *Keeper) checkLockout(ctx context.Context, key string, now time.Time) er
 	if k.cfg.LockoutBase <= 0 {
 		return nil
 	}
-	if meta, err := k.store.Get(ctx, lockoutKey(key)); err == nil {
-		if !meta.LockedUntil.IsZero() && now.Before(meta.LockedUntil) {
-			return ErrLockedOut
+	meta, err := k.store.Get(ctx, lockoutKey(key))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrExpired) {
+			return nil
 		}
+		return err
+	}
+	if !meta.LockedUntil.IsZero() && now.Before(meta.LockedUntil) {
+		return ErrLockedOut
 	}
 	return nil
 }
 
-func (k *Keeper) recordFailure(ctx context.Context, key string, now time.Time) {
+func (k *Keeper) recordFailure(ctx context.Context, key string, now time.Time) error {
 	if k.cfg.LockoutBase <= 0 {
-		return
+		return nil
 	}
 	lk := lockoutKey(key)
+	if ac, ok := k.store.(AtomicController); ok {
+		return ac.RecordFailure(ctx, lk, now, k.cfg.LockoutThreshold, k.cfg.MaxRetries, k.cfg.LockoutBase, k.cfg.LockoutMax, k.cfg.LockoutWindow)
+	}
+
 	meta, err := k.store.Get(ctx, lk)
 	if err != nil {
+		if !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrExpired) {
+			return err
+		}
 		meta = TokenMetadata{CreatedAt: now}
 	}
 	meta.Attempts++
@@ -177,39 +189,22 @@ func (k *Keeper) recordFailure(ctx context.Context, key string, now time.Time) {
 		}
 	}
 	meta.ExpiresAt = now.Add(ttl)
-	_ = k.store.Set(ctx, lk, meta)
+	return k.store.Set(ctx, lk, meta)
 }
 
 // Knock generates a verification code, saves its hash to the store, and delivers the code.
 func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 	key := normalizeRecipient(recipient)
 	now := time.Now()
-	mu := k.lockFor(key)
-	mu.Lock()
-
-	if err := k.checkLockout(ctx, key, now); err != nil {
-		mu.Unlock()
-		return err
-	}
-
-	if k.cfg.Cooldown > 0 {
-		if cd, err := k.store.Get(ctx, cooldownKey(key)); err == nil {
-			if now.Before(cd.ExpiresAt) {
-				mu.Unlock()
-				return ErrCooldownActive
-			}
-		}
-		if existing, err := k.store.Get(ctx, tokenKey(key)); err == nil {
-			if !existing.CreatedAt.IsZero() && now.Sub(existing.CreatedAt) < k.cfg.Cooldown {
-				mu.Unlock()
-				return ErrCooldownActive
-			}
-		}
+	tk := tokenKey(key)
+	ck := cooldownKey(key)
+	lk := ""
+	if k.cfg.LockoutBase > 0 {
+		lk = lockoutKey(key)
 	}
 
 	code, err := k.cfg.Generator(k.cfg.CodeLength)
 	if err != nil {
-		mu.Unlock()
 		return err
 	}
 
@@ -221,28 +216,67 @@ func (k *Keeper) Knock(ctx context.Context, recipient string) error {
 		Attempts:  0,
 	}
 
-	tk := tokenKey(key)
-	if err := k.store.Set(ctx, tk, meta); err != nil {
+	if ac, ok := k.store.(AtomicController); ok {
+		if err := ac.AcquireKnock(ctx, tk, ck, lk, meta, k.cfg.Cooldown, now); err != nil {
+			return err
+		}
+	} else {
+		mu := k.lockFor(key)
+		mu.Lock()
+
+		if err := k.checkLockout(ctx, key, now); err != nil {
+			mu.Unlock()
+			return err
+		}
+
+		if k.cfg.Cooldown > 0 {
+			if cd, err := k.store.Get(ctx, ck); err == nil {
+				if now.Before(cd.ExpiresAt) {
+					mu.Unlock()
+					return ErrCooldownActive
+				}
+			} else if !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrExpired) {
+				mu.Unlock()
+				return err
+			}
+			if existing, err := k.store.Get(ctx, tk); err == nil {
+				if !existing.CreatedAt.IsZero() && now.Sub(existing.CreatedAt) < k.cfg.Cooldown {
+					mu.Unlock()
+					return ErrCooldownActive
+				}
+			} else if !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrExpired) {
+				mu.Unlock()
+				return err
+			}
+		}
+
+		if err := k.store.Set(ctx, tk, meta); err != nil {
+			mu.Unlock()
+			return err
+		}
+		if k.cfg.Cooldown > 0 {
+			if err := k.store.Set(ctx, ck, TokenMetadata{
+				CreatedAt: now,
+				ExpiresAt: now.Add(k.cfg.Cooldown),
+			}); err != nil {
+				_ = k.store.Delete(ctx, tk)
+				mu.Unlock()
+				return err
+			}
+		}
 		mu.Unlock()
-		return err
 	}
-	if k.cfg.Cooldown > 0 {
-		_ = k.store.Set(ctx, cooldownKey(key), TokenMetadata{
-			CreatedAt: now,
-			ExpiresAt: now.Add(k.cfg.Cooldown),
-		})
-	}
-	mu.Unlock()
 
 	if err := k.deliverer.Deliver(ctx, recipient, code); err != nil {
 		// Roll back stored token and cooldown if delivery failed so the user is not blocked,
 		// but only if the store still holds the exact token we wrote.
+		mu := k.lockFor(key)
 		mu.Lock()
 		if cur, getErr := k.store.Get(ctx, tk); getErr == nil && cur.Code == hashed && cur.CreatedAt.Equal(now) {
 			_ = k.store.Delete(ctx, tk)
 			if k.cfg.Cooldown > 0 {
-				if cd, cdErr := k.store.Get(ctx, cooldownKey(key)); cdErr == nil && cd.CreatedAt.Equal(now) {
-					_ = k.store.Delete(ctx, cooldownKey(key))
+				if cd, cdErr := k.store.Get(ctx, ck); cdErr == nil && cd.CreatedAt.Equal(now) {
+					_ = k.store.Delete(ctx, ck)
 				}
 			}
 		}
@@ -273,10 +307,14 @@ func (k *Keeper) Verify(ctx context.Context, recipient string, code string) (boo
 			return true, nil
 		}
 		if errors.Is(err, ErrInvalidCode) || errors.Is(err, ErrMaxRetriesExceeded) {
-			mu := k.lockFor(key)
-			mu.Lock()
-			k.recordFailure(ctx, key, time.Now())
-			mu.Unlock()
+			if _, isAtomic := k.store.(AtomicController); isAtomic {
+				_ = k.recordFailure(ctx, key, time.Now())
+			} else {
+				mu := k.lockFor(key)
+				mu.Lock()
+				_ = k.recordFailure(ctx, key, time.Now())
+				mu.Unlock()
+			}
 		}
 		return verified, err
 	}

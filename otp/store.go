@@ -51,6 +51,13 @@ type AtomicVerifier interface {
 	VerifyAndConsume(ctx context.Context, key, code string, maxRetries int) (bool, error)
 }
 
+// AtomicController is an optional interface that Store implementations can implement to
+// atomically enforce multi-replica knock cooldown/lockout checks and cumulative failure backoff.
+type AtomicController interface {
+	AcquireKnock(ctx context.Context, tokenKey, cooldownKey, lockoutKey string, meta TokenMetadata, cooldown time.Duration, now time.Time) error
+	RecordFailure(ctx context.Context, lockoutKey string, now time.Time, threshold, step int, base, max, window time.Duration) error
+}
+
 type memoryTokenEntry struct {
 	key     string
 	meta    TokenMetadata
@@ -218,5 +225,79 @@ func (s *memoryStore) Delete(ctx context.Context, key string) error {
 	defer s.mu.Unlock()
 
 	s.bucketFor(key).del(key)
+	return nil
+}
+
+// AcquireKnock atomically checks lockout and cooldown and persists the new token and cooldown.
+func (s *memoryStore) AcquireKnock(ctx context.Context, tk, ck, lk string, meta TokenMetadata, cooldown time.Duration, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if lk != "" {
+		if lockMeta, err := s.controls.get(lk); err == nil {
+			if !lockMeta.LockedUntil.IsZero() && now.Before(lockMeta.LockedUntil) {
+				return ErrLockedOut
+			}
+		}
+	}
+
+	if cooldown > 0 {
+		if cd, err := s.controls.get(ck); err == nil {
+			if now.Before(cd.ExpiresAt) {
+				return ErrCooldownActive
+			}
+		}
+		if existing, err := s.tokens.get(tk); err == nil {
+			if !existing.CreatedAt.IsZero() && now.Sub(existing.CreatedAt) < cooldown {
+				return ErrCooldownActive
+			}
+		}
+	}
+
+	s.tokens.set(tk, meta)
+	if cooldown > 0 {
+		s.controls.set(ck, TokenMetadata{
+			CreatedAt: now,
+			ExpiresAt: now.Add(cooldown),
+		})
+	}
+	return nil
+}
+
+// RecordFailure atomically increments the recipient's cumulative failure counter and applies
+// exponential lockout backoff once attempts reach threshold.
+func (s *memoryStore) RecordFailure(ctx context.Context, lk string, now time.Time, threshold, step int, base, maxBackoff, window time.Duration) error {
+	if base <= 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	meta, err := s.controls.get(lk)
+	if err != nil {
+		meta = TokenMetadata{CreatedAt: now}
+	}
+	meta.Attempts++
+
+	ttl := window
+	if meta.Attempts >= threshold {
+		if step <= 0 {
+			step = 1
+		}
+		strikes := (meta.Attempts - threshold) / step
+		if strikes > 10 {
+			strikes = 10
+		}
+		backoff := base << strikes
+		if backoff <= 0 || backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+		meta.LockedUntil = now.Add(backoff)
+		if backoff*2 > ttl {
+			ttl = backoff * 2
+		}
+	}
+	meta.ExpiresAt = now.Add(ttl)
+	s.controls.set(lk, meta)
 	return nil
 }

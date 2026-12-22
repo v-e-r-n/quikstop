@@ -476,3 +476,31 @@ func TestKeeper_ControlKeyNamespaceIsolation(t *testing.T) {
 		t.Fatalf("expected victim cooldown control key to remain intact, got %v", err)
 	}
 }
+
+type failingStore struct {
+	err error
+}
+
+func (f *failingStore) Set(context.Context, string, otp.TokenMetadata) error    { return f.err }
+func (f *failingStore) Get(context.Context, string) (otp.TokenMetadata, error)  { return otp.TokenMetadata{}, f.err }
+func (f *failingStore) IncrementAttempts(context.Context, string) error         { return f.err }
+func (f *failingStore) Delete(context.Context, string) error                    { return f.err }
+
+func TestKeeper_FailsClosedOnStoreError(t *testing.T) {
+	storeErr := errors.New("redis connection refused")
+	keeper := otp.New(&failingStore{err: storeErr}, &mockDeliverer{}, otp.Config{
+		CodeLength:  6,
+		TTL:         5 * time.Minute,
+		MaxRetries:  3,
+		Cooldown:    30 * time.Second,
+		LockoutBase: time.Minute,
+	})
+
+	ctx := context.Background()
+	if err := keeper.Knock(ctx, "user@example.com"); !errors.Is(err, storeErr) {
+		t.Fatalf("expected Knock to fail closed with store error, got %v", err)
+	}
+	if ok, err := keeper.Verify(ctx, "user@example.com", "123456"); ok || !errors.Is(err, storeErr) {
+		t.Fatalf("expected Verify to fail closed with store error, got ok=%t err=%v", ok, err)
+	}
+}

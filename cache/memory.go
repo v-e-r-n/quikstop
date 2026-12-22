@@ -121,13 +121,18 @@ func (c *MemoryCache) Set(ctx context.Context, key string, val any, ttl time.Dur
 		return nil
 	}
 
+	stored, err := snapshotForMemory(val)
+	if err != nil {
+		return err
+	}
+
 	var expiresAt time.Time
 	if ttl > 0 {
 		expiresAt = time.Now().Add(ttl)
 	}
 
 	if existing, ok := c.entries[key]; ok {
-		existing.val = val
+		existing.val = stored
 		existing.expiresAt = expiresAt
 		c.lru.MoveToFront(existing.lruElem)
 		return nil
@@ -144,7 +149,7 @@ func (c *MemoryCache) Set(ctx context.Context, key string, val any, ttl time.Dur
 
 	entry := &memoryEntry{
 		key:       key,
-		val:       val,
+		val:       stored,
 		expiresAt: expiresAt,
 	}
 	entry.lruElem = c.lru.PushFront(entry)
