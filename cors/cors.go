@@ -76,24 +76,43 @@ func Handler(opts ...Option) func(http.Handler) http.Handler {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reqOrigin := r.Header.Get("Origin")
+			originAllowed := false
+
 			if allowAll {
 				w.Header().Set("Access-Control-Allow-Origin", "*")
+				originAllowed = true
 			} else {
-				reqOrigin := r.Header.Get("Origin")
+				// Always emit Vary: Origin when origin policy is non-wildcard so shared caches
+				// never reuse responses across differing or absent Origin headers.
+				w.Header().Add("Vary", "Origin")
 				if reqOrigin != "" {
 					if _, ok := allowedSet[reqOrigin]; ok {
 						w.Header().Set("Access-Control-Allow-Origin", reqOrigin)
-						w.Header().Add("Vary", "Origin")
+						originAllowed = true
 					}
-				} else if len(cfg.AllowedOrigins) == 1 {
-					w.Header().Set("Access-Control-Allow-Origin", cfg.AllowedOrigins[0])
+				} else if len(allowedSet) == 1 {
+					for only := range allowedSet {
+						w.Header().Set("Access-Control-Allow-Origin", only)
+						originAllowed = true
+					}
 				}
 			}
-			w.Header().Set("Access-Control-Allow-Methods", methods)
-			w.Header().Set("Access-Control-Allow-Headers", headers)
 
-			if r.Method == http.MethodOptions {
-				w.WriteHeader(http.StatusOK)
+			// Only intercept genuine CORS preflight requests (OPTIONS + Origin + Access-Control-Request-Method).
+			isPreflight := r.Method == http.MethodOptions &&
+				reqOrigin != "" &&
+				r.Header.Get("Access-Control-Request-Method") != ""
+			if isPreflight {
+				w.Header().Add("Vary", "Access-Control-Request-Method")
+				w.Header().Add("Vary", "Access-Control-Request-Headers")
+				if !originAllowed {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				w.Header().Set("Access-Control-Allow-Methods", methods)
+				w.Header().Set("Access-Control-Allow-Headers", headers)
+				w.WriteHeader(http.StatusNoContent)
 				return
 			}
 

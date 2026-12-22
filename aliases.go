@@ -33,7 +33,10 @@ const (
 	DialectPostgres = db.DialectPostgres
 )
 
-var ConnectDB = db.Connect
+var (
+	ConnectDB        = db.Connect
+	ConnectDBContext = db.ConnectContext
+)
 
 // -----------------------------------------------------------------------------
 // CORS (quikstop/cors)
@@ -55,7 +58,13 @@ var (
 
 type ErrorPayload = httputil.ErrorPayload
 
+const MaxJSONBodyBytes = httputil.MaxJSONBodyBytes
+
 var (
+	ErrNilRequestBody = httputil.ErrNilRequestBody
+	ErrBodyTooLarge   = httputil.ErrBodyTooLarge
+	ErrTrailingJSON   = httputil.ErrTrailingJSON
+
 	JSON       = httputil.JSON
 	Error      = httputil.Error
 	DecodeJSON = httputil.DecodeJSON
@@ -77,6 +86,7 @@ const (
 var (
 	ErrInvalidJWTToken = jwt.ErrInvalidToken
 	ErrMissingJWTToken = jwt.ErrMissingToken
+	ErrWeakJWTSecret   = jwt.ErrWeakSecret
 
 	GenerateJWT             = jwt.Generate
 	GenerateJWTRefreshToken = jwt.GenerateRefreshToken
@@ -105,9 +115,12 @@ const (
 )
 
 var (
+	ErrInsecureProxyListURL = limiter.ErrInsecureProxyListURL
+
 	NewLimiter             = limiter.New
 	RateLimitMiddleware    = limiter.Handler
 	GetClientIP            = limiter.GetClientIP
+	FetchTrustedProxies    = limiter.FetchTrustedProxies
 	WithOnLimit            = limiter.WithOnLimit
 	WithCleanupInterval    = limiter.WithCleanupInterval
 	WithMaxClients         = limiter.WithMaxClients
@@ -133,16 +146,22 @@ type RecipientResolver = events.RecipientResolver
 type EventBus = events.EventBus
 type EventBusOption = events.EventBusOption
 type StreamManager = events.StreamManager
+type StreamManagerOption = events.StreamManagerOption
 type Dispatcher = events.Dispatcher
+type DispatcherOption = events.DispatcherOption
 type SSEConfig = events.SSEConfig
 
 var (
-	NewEvent         = events.NewEvent
-	NewEventBus      = events.NewEventBus
-	NewStreamManager = events.NewStreamManager
-	NewDispatcher    = events.NewDispatcher
-	NewSSEHandler    = events.NewSSEHandler
-	WithOnDrop       = events.WithOnDrop
+	NewEvent              = events.NewEvent
+	NewEventBus           = events.NewEventBus
+	NewStreamManager      = events.NewStreamManager
+	NewDispatcher         = events.NewDispatcher
+	NewSSEHandler         = events.NewSSEHandler
+	WithOnDrop            = events.WithOnDrop
+	WithMaxConnsPerClient = events.WithMaxConnsPerClient
+	WithMaxTotalConns     = events.WithMaxTotalConns
+	WithDispatcherWorkers = events.WithDispatcherWorkers
+	WithResolveTimeout    = events.WithResolveTimeout
 )
 
 // -----------------------------------------------------------------------------
@@ -152,6 +171,7 @@ var (
 type OTPKeeper = otp.Keeper
 type OTPStore = otp.Store
 type OTPAtomicVerifier = otp.AtomicVerifier
+type OTPAtomicController = otp.AtomicController
 type OTPRedisStore = otp.RedisStore
 type OTPDeliverer = otp.Deliverer
 type OTPConfig = otp.Config
@@ -167,6 +187,7 @@ var (
 	ErrOTPCooldownActive  = otp.ErrCooldownActive
 	ErrOTPLockedOut       = otp.ErrLockedOut
 	ErrOTPStoreFull       = otp.ErrStoreFull
+	ErrInvalidRecipient   = otp.ErrInvalidRecipient
 
 	NewOTP                   = otp.New
 	NewMemoryOTPStore        = otp.NewMemoryStore
@@ -188,6 +209,11 @@ type ConsoleMcFeely = mcfeely.ConsoleMcFeely
 type SmtpMcFeely = mcfeely.SmtpMcFeely
 
 var (
+	ErrInvalidHeaderValue = mcfeely.ErrInvalidHeaderValue
+	ErrInvalidAddress     = mcfeely.ErrInvalidAddress
+	ErrTLSRequired        = mcfeely.ErrTLSRequired
+	ErrAuthUnsupported    = mcfeely.ErrAuthUnsupported
+
 	NewConsoleMcFeely = mcfeely.NewConsoleMcFeely
 	NewSmtpMcFeely    = mcfeely.NewSmtpMcFeely
 )

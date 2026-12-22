@@ -2,6 +2,7 @@ package quikstop
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,18 +14,34 @@ import (
 
 // ListenAndServeGracefully boots the server in the background and intercepts
 // SIGINT/SIGTERM to safely flush connections before shutting down.
-func ListenAndServeGracefully(srv *http.Server, shutdownTimeout time.Duration) {
+// Returns any listen or graceful-shutdown error so callers can run deferred cleanups.
+func ListenAndServeGracefully(srv *http.Server, shutdownTimeout time.Duration) error {
+	if srv == nil {
+		return errors.New("quikstop: http.Server must not be nil")
+	}
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = 5 * time.Second
+	}
+	errCh := make(chan error, 1)
 	go func() {
 		core.Logger().Info("Server listening", "addr", srv.Addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			core.Logger().Error("Server failed to listen", "error", err)
-			os.Exit(1)
+			errCh <- err
+			return
 		}
+		errCh <- nil
 	}()
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
-	<-stop
+	defer signal.Stop(stop)
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-stop:
+	}
 
 	core.Logger().Info("Shutting down server gracefully...")
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -32,7 +49,8 @@ func ListenAndServeGracefully(srv *http.Server, shutdownTimeout time.Duration) {
 
 	if err := srv.Shutdown(ctx); err != nil {
 		core.Logger().Error("Server graceful shutdown failed", "error", err)
-		os.Exit(1)
+		return err
 	}
 	core.Logger().Info("Server stopped successfully")
+	return nil
 }

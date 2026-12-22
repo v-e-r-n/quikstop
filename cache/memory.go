@@ -85,6 +85,10 @@ func (c *MemoryCache) Get(ctx context.Context, key string, dest any) error {
 	}
 
 	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return ErrClosed
+	}
 	entry, ok := c.entries[key]
 	if !ok {
 		c.mu.Unlock()
@@ -110,15 +114,30 @@ func (c *MemoryCache) Set(ctx context.Context, key string, val any, ttl time.Dur
 		return ErrClosed
 	}
 
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	if ttl < 0 {
+		c.mu.Lock()
+		if c.closed.Load() {
+			c.mu.Unlock()
+			return ErrClosed
+		}
 		if existing, ok := c.entries[key]; ok {
 			c.lru.Remove(existing.lruElem)
 			delete(c.entries, key)
 		}
+		c.mu.Unlock()
 		return nil
+	}
+
+	// Snapshot/serialize outside the write lock to avoid blocking concurrent cache access.
+	stored, err := snapshotForMemory(val)
+	if err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed.Load() {
+		return ErrClosed
 	}
 
 	var expiresAt time.Time
@@ -127,7 +146,7 @@ func (c *MemoryCache) Set(ctx context.Context, key string, val any, ttl time.Dur
 	}
 
 	if existing, ok := c.entries[key]; ok {
-		existing.val = val
+		existing.val = stored
 		existing.expiresAt = expiresAt
 		c.lru.MoveToFront(existing.lruElem)
 		return nil
@@ -144,7 +163,7 @@ func (c *MemoryCache) Set(ctx context.Context, key string, val any, ttl time.Dur
 
 	entry := &memoryEntry{
 		key:       key,
-		val:       val,
+		val:       stored,
 		expiresAt: expiresAt,
 	}
 	entry.lruElem = c.lru.PushFront(entry)
@@ -157,6 +176,10 @@ func (c *MemoryCache) Delete(ctx context.Context, key string) error {
 		return ErrClosed
 	}
 	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return ErrClosed
+	}
 	if existing, ok := c.entries[key]; ok {
 		c.lru.Remove(existing.lruElem)
 		delete(c.entries, key)
@@ -166,9 +189,7 @@ func (c *MemoryCache) Delete(ctx context.Context, key string) error {
 }
 
 func (c *MemoryCache) Close() error {
-	if c.closed.Swap(true) {
-		return nil
-	}
+	c.closed.Store(true)
 	c.closeOnce.Do(func() {
 		close(c.stopSweeper)
 		<-c.sweeperDone

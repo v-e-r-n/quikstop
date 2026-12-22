@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"strings"
 	"time"
@@ -17,9 +18,15 @@ const defaultSMTPTimeout = 15 * time.Second
 // ErrInvalidHeaderValue is returned when an email header field contains CR, LF, or NUL bytes.
 var ErrInvalidHeaderValue = errors.New("mcfeely: email header contains invalid control characters")
 
-// ErrTLSRequired is returned when SMTP authentication is requested against a non-loopback
-// server that does not advertise STARTTLS.
+// ErrInvalidAddress is returned when a sender or recipient address fails RFC 5322 validation
+// or contains unsafe SMTP envelope characters.
+var ErrInvalidAddress = errors.New("mcfeely: invalid email address")
+
+// ErrTLSRequired is returned when a non-loopback SMTP server does not support TLS/STARTTLS.
 var ErrTLSRequired = errors.New("mcfeely: SMTP server does not support STARTTLS")
+
+// ErrAuthUnsupported is returned when SMTP credentials are configured but the server does not advertise AUTH.
+var ErrAuthUnsupported = errors.New("mcfeely: SMTP server does not advertise AUTH")
 
 func isLoopbackHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
@@ -34,6 +41,33 @@ func isLoopbackHost(host string) bool {
 
 func hasHeaderInjection(val string) bool {
 	return strings.ContainsAny(val, "\r\n\x00")
+}
+
+// parseEnvelopeAddress validates an RFC 5322 email address and returns the bare
+// local@domain address safe for SMTP MAIL FROM / RCPT TO commands.
+func parseEnvelopeAddress(raw string) (*mail.Address, error) {
+	if hasHeaderInjection(raw) {
+		return nil, ErrInvalidHeaderValue
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, ErrInvalidAddress
+	}
+	addr, err := mail.ParseAddress(trimmed)
+	if err != nil {
+		return nil, ErrInvalidAddress
+	}
+	if addr.Address == "" || strings.ContainsAny(addr.Address, "\r\n\x00<> \t") {
+		return nil, ErrInvalidAddress
+	}
+	return addr, nil
+}
+
+// normalizeCRLF converts bare LF and CR line endings to RFC 5321 CRLF.
+func normalizeCRLF(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.ReplaceAll(s, "\n", "\r\n")
 }
 
 type SmtpMcFeely struct {
@@ -58,11 +92,19 @@ func (s *SmtpMcFeely) Send(ctx context.Context, to, subject, body string) error 
 	if hasHeaderInjection(to) || hasHeaderInjection(s.from) || hasHeaderInjection(subject) {
 		return ErrInvalidHeaderValue
 	}
+	fromAddr, err := parseEnvelopeAddress(s.from)
+	if err != nil {
+		return err
+	}
+	toAddr, err := parseEnvelopeAddress(to)
+	if err != nil {
+		return err
+	}
 
 	core.Logger().Info("Sending SMTP email",
 		"component", "mcfeely",
-		"to", to,
-		"from", s.from,
+		"to", toAddr.Address,
+		"from", fromAddr.Address,
 		"host", s.host,
 		"port", s.port,
 		"subject", subject,
@@ -72,14 +114,14 @@ func (s *SmtpMcFeely) Send(ctx context.Context, to, subject, body string) error 
 	if s.username != "" || s.password != "" {
 		auth = smtp.PlainAuth("", s.username, s.password, s.host)
 	}
-	msg := []byte("To: " + to + "\r\n" +
-		"From: " + s.from + "\r\n" +
+	msg := []byte("To: " + toAddr.String() + "\r\n" +
+		"From: " + fromAddr.String() + "\r\n" +
 		"Subject: " + subject + "\r\n" +
 		"\r\n" +
-		body + "\r\n")
+		normalizeCRLF(body) + "\r\n")
 
 	addr := net.JoinHostPort(s.host, s.port)
-	if err := sendMailContext(ctx, addr, s.host, s.port, auth, s.from, []string{to}, msg); err != nil {
+	if err := sendMailContext(ctx, addr, s.host, s.port, auth, fromAddr.Address, []string{toAddr.Address}, msg); err != nil {
 		core.Logger().Error("SMTP delivery failed",
 			"component", "mcfeely",
 			"to", to,
@@ -154,14 +196,16 @@ func sendMailContext(ctx context.Context, addr, host, port string, auth smtp.Aut
 			tlsActive = true
 		}
 	}
+	if !tlsActive && !isLoopbackHost(host) {
+		return ErrTLSRequired
+	}
 	if auth != nil {
-		if !tlsActive && !isLoopbackHost(host) {
-			return ErrTLSRequired
+		ok, _ := c.Extension("AUTH")
+		if !ok {
+			return ErrAuthUnsupported
 		}
-		if ok, _ := c.Extension("AUTH"); ok {
-			if err := c.Auth(auth); err != nil {
-				return err
-			}
+		if err := c.Auth(auth); err != nil {
+			return err
 		}
 	}
 	if err := c.Mail(from); err != nil {
@@ -183,5 +227,8 @@ func sendMailContext(ctx context.Context, addr, host, port string, auth smtp.Aut
 	if err := w.Close(); err != nil {
 		return err
 	}
-	return c.Quit()
+	// Message has already been accepted by the SMTP server; ignore transient QUIT errors
+	// so callers (e.g. OTP delivery) do not roll back an already-delivered email.
+	_ = c.Quit()
+	return nil
 }

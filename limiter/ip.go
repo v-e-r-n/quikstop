@@ -2,11 +2,15 @@ package limiter
 
 import (
 	"bufio"
+	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -43,14 +47,24 @@ func extractClientIP(r *http.Request, trusted []netip.Prefix, headers []string) 
 	}
 
 	// 1. Check explicitly opted-in IP headers (e.g. WithHeader("CF-Connecting-IP")),
-	// reading from the last header value first so a proxy-appended header beats a spoofed first value.
+	// inspecting only the rightmost proxy-appended value and stopping if it is unparseable
+	// so we never fall through left into a client-spoofed header value.
 	for _, h := range headers {
 		vals := r.Header.Values(h)
-		for i := len(vals) - 1; i >= 0; i-- {
-			if addr, ok := parseAddr(vals[i]); ok {
-				return addr.String()
-			}
+		if len(vals) == 0 {
+			continue
 		}
+		last := strings.TrimSpace(vals[len(vals)-1])
+		if last == "" {
+			continue
+		}
+		parts := strings.Split(last, ",")
+		rightmost := strings.TrimSpace(parts[len(parts)-1])
+		if addr, ok := parseAddr(rightmost); ok {
+			return addr.String()
+		}
+		// Rightmost value was present but invalid; do not trust earlier values or fall through to XFF.
+		return peerAddr.String()
 	}
 
 	// 2. Walk X-Forwarded-For right-to-left across all header lines, stripping
@@ -112,6 +126,10 @@ func parseTrustedProxies(cidrs []string) []netip.Prefix {
 			continue
 		}
 		if p, err := netip.ParsePrefix(s); err == nil {
+			// Reject wildcard prefixes (0.0.0.0/0, ::/0) that would trust the entire internet.
+			if p.Bits() == 0 {
+				continue
+			}
 			prefixes = append(prefixes, p)
 			continue
 		}
@@ -134,12 +152,45 @@ func isTrustedProxy(addr netip.Addr, trusted []netip.Prefix) bool {
 
 const maxTrustedProxyListBytes = 1 << 20 // 1 MiB
 
+// ErrInsecureProxyListURL is returned when a trusted proxy list URL does not use HTTPS
+// (including across HTTP redirects).
+var ErrInsecureProxyListURL = errors.New("limiter: trusted proxy list URL must use https")
+
 var trustedProxyHTTPClient = &http.Client{
 	Timeout: 10 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("limiter: too many redirects while fetching trusted proxy list")
+		}
+		if !strings.EqualFold(req.URL.Scheme, "https") {
+			return ErrInsecureProxyListURL
+		}
+		return nil
+	},
 }
 
-func fetchTrustedProxies(url string) ([]netip.Prefix, error) {
-	resp, err := trustedProxyHTTPClient.Get(url)
+// FetchTrustedProxies retrieves a newline-delimited list of CIDRs or IP addresses from
+// an HTTPS URL using the provided context. Blank lines and '#' comments are ignored.
+// Callers needing strict startup error handling should call FetchTrustedProxies and pass
+// the returned CIDRs to WithTrustedProxies.
+func FetchTrustedProxies(ctx context.Context, rawURL string) ([]string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("limiter: invalid trusted proxy list URL: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return nil, ErrInsecureProxyListURL
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := trustedProxyHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -150,8 +201,16 @@ func fetchTrustedProxies(url string) ([]netip.Prefix, error) {
 		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
 
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxTrustedProxyListBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxTrustedProxyListBytes {
+		return nil, errors.New("limiter: trusted proxy list exceeds maximum allowed size")
+	}
+
 	var lines []string
-	scanner := bufio.NewScanner(io.LimitReader(resp.Body, maxTrustedProxyListBytes))
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -160,6 +219,17 @@ func fetchTrustedProxies(url string) ([]netip.Prefix, error) {
 		lines = append(lines, line)
 	}
 	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	if len(parseTrustedProxies(lines)) == 0 {
+		return nil, errors.New("limiter: trusted proxy list contained no valid non-wildcard CIDRs")
+	}
+	return lines, nil
+}
+
+func fetchTrustedProxies(ctx context.Context, rawURL string) ([]netip.Prefix, error) {
+	lines, err := FetchTrustedProxies(ctx, rawURL)
+	if err != nil {
 		return nil, err
 	}
 	return parseTrustedProxies(lines), nil

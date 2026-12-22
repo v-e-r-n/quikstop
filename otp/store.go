@@ -18,6 +18,7 @@ var (
 
 const (
 	defaultMaxTokens  = 100_000
+	tokenKeyPrefix    = "token:"
 	cooldownKeyPrefix = "cooldown:"
 	lockoutKeyPrefix  = "lockout:"
 )
@@ -48,6 +49,15 @@ type Store interface {
 // atomically across replicas without relying on an in-process mutex.
 type AtomicVerifier interface {
 	VerifyAndConsume(ctx context.Context, key, code string, maxRetries int) (bool, error)
+}
+
+// AtomicController is an optional interface that Store implementations can implement to
+// atomically enforce multi-replica knock cooldown/lockout checks, CAS rollback, and
+// combined verify-and-lockout accounting.
+type AtomicController interface {
+	AcquireKnock(ctx context.Context, tokenKey, cooldownKey, lockoutKey string, meta TokenMetadata, cooldown time.Duration, now time.Time) error
+	RollbackKnock(ctx context.Context, tokenKey, cooldownKey, expectedCode string, expectedCreatedAt time.Time) error
+	VerifyWithLockout(ctx context.Context, tokenKey, lockoutKey, code string, maxRetries int, now time.Time, threshold, step int, base, maxBackoff, window time.Duration) (bool, error)
 }
 
 type memoryTokenEntry struct {
@@ -114,9 +124,10 @@ func (b *boundedLRU) del(key string) {
 
 // memoryStore is a thread-safe, bounded, O(1) LRU in-memory implementation of Store.
 type memoryStore struct {
-	mu       sync.Mutex
-	tokens   boundedLRU
-	controls boundedLRU
+	mu        sync.Mutex
+	tokens    boundedLRU
+	cooldowns boundedLRU
+	lockouts  boundedLRU
 }
 
 // NewMemoryStore creates a new bounded in-memory Store (default cap: 100,000 entries, LRU eviction).
@@ -130,14 +141,18 @@ func NewBoundedMemoryStore(maxTokens int) Store {
 		maxTokens = defaultMaxTokens
 	}
 	return &memoryStore{
-		tokens:   newBoundedLRU(maxTokens),
-		controls: newBoundedLRU(maxTokens * 2),
+		tokens:    newBoundedLRU(maxTokens),
+		cooldowns: newBoundedLRU(maxTokens),
+		lockouts:  newBoundedLRU(maxTokens),
 	}
 }
 
 func (s *memoryStore) bucketFor(key string) *boundedLRU {
-	if isControlKey(key) {
-		return &s.controls
+	if strings.HasPrefix(key, cooldownKeyPrefix) {
+		return &s.cooldowns
+	}
+	if strings.HasPrefix(key, lockoutKeyPrefix) {
+		return &s.lockouts
 	}
 	return &s.tokens
 }
@@ -218,4 +233,138 @@ func (s *memoryStore) Delete(ctx context.Context, key string) error {
 
 	s.bucketFor(key).del(key)
 	return nil
+}
+
+// AcquireKnock atomically checks lockout and cooldown and persists the new token and cooldown.
+func (s *memoryStore) AcquireKnock(ctx context.Context, tk, ck, lk string, meta TokenMetadata, cooldown time.Duration, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if lk != "" {
+		if lockMeta, err := s.lockouts.get(lk); err == nil {
+			if !lockMeta.LockedUntil.IsZero() && now.Before(lockMeta.LockedUntil) {
+				return ErrLockedOut
+			}
+		}
+	}
+
+	if cooldown > 0 {
+		if cd, err := s.cooldowns.get(ck); err == nil {
+			if now.Before(cd.ExpiresAt) {
+				return ErrCooldownActive
+			}
+		}
+		if existing, err := s.tokens.get(tk); err == nil {
+			if !existing.CreatedAt.IsZero() && now.Sub(existing.CreatedAt) < cooldown {
+				return ErrCooldownActive
+			}
+		}
+	}
+
+	s.tokens.set(tk, meta)
+	if cooldown > 0 {
+		s.cooldowns.set(ck, TokenMetadata{
+			CreatedAt: now,
+			ExpiresAt: now.Add(cooldown),
+		})
+	}
+	return nil
+}
+
+// RollbackKnock atomically deletes tokenKey and cooldownKey only if they still match the
+// token written by the failed Knock call.
+func (s *memoryStore) RollbackKnock(ctx context.Context, tk, ck, expectedCode string, expectedCreatedAt time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if cur, err := s.tokens.get(tk); err == nil && cur.Code == expectedCode && cur.CreatedAt.Equal(expectedCreatedAt) {
+		s.tokens.del(tk)
+		if ck != "" {
+			if cd, cdErr := s.cooldowns.get(ck); cdErr == nil && cd.CreatedAt.Equal(expectedCreatedAt) {
+				s.cooldowns.del(ck)
+			}
+		}
+	}
+	return nil
+}
+
+// VerifyWithLockout atomically checks lockout, verifies the hashed code, clears lockout on
+// success, or increments cumulative failure backoff on mismatch/exhaustion.
+func (s *memoryStore) VerifyWithLockout(ctx context.Context, tk, lk, code string, maxRetries int, now time.Time, threshold, step int, base, maxBackoff, window time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if lk != "" && base > 0 {
+		if lockMeta, err := s.lockouts.get(lk); err == nil {
+			if !lockMeta.LockedUntil.IsZero() && now.Before(lockMeta.LockedUntil) {
+				return false, ErrLockedOut
+			}
+		}
+	}
+
+	entry, ok := s.tokens.entries[tk]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if now.After(entry.meta.ExpiresAt) {
+		s.tokens.lru.Remove(entry.lruElem)
+		delete(s.tokens.entries, tk)
+		return false, ErrExpired
+	}
+	if entry.meta.Attempts >= maxRetries {
+		s.tokens.lru.Remove(entry.lruElem)
+		delete(s.tokens.entries, tk)
+		s.recordFailureLocked(lk, now, threshold, step, base, maxBackoff, window)
+		return false, ErrMaxRetriesExceeded
+	}
+	if subtle.ConstantTimeCompare([]byte(entry.meta.Code), []byte(code)) == 1 {
+		s.tokens.lru.Remove(entry.lruElem)
+		delete(s.tokens.entries, tk)
+		if lk != "" {
+			s.lockouts.del(lk)
+		}
+		return true, nil
+	}
+
+	entry.meta.Attempts++
+	s.recordFailureLocked(lk, now, threshold, step, base, maxBackoff, window)
+	if entry.meta.Attempts >= maxRetries {
+		s.tokens.lru.Remove(entry.lruElem)
+		delete(s.tokens.entries, tk)
+		return false, ErrMaxRetriesExceeded
+	}
+	s.tokens.lru.MoveToFront(entry.lruElem)
+	return false, ErrInvalidCode
+}
+
+func (s *memoryStore) recordFailureLocked(lk string, now time.Time, threshold, step int, base, maxBackoff, window time.Duration) {
+	if lk == "" || base <= 0 {
+		return
+	}
+	meta, err := s.lockouts.get(lk)
+	if err != nil {
+		meta = TokenMetadata{CreatedAt: now}
+	}
+	meta.Attempts++
+
+	ttl := window
+	if meta.Attempts >= threshold {
+		if step <= 0 {
+			step = 1
+		}
+		strikes := (meta.Attempts - threshold) / step
+		if strikes > 10 {
+			strikes = 10
+		}
+		backoff := base << strikes
+		if backoff <= 0 || backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+		meta.LockedUntil = now.Add(backoff)
+		if backoff*2 > ttl {
+			ttl = backoff * 2
+		}
+	}
+	meta.ExpiresAt = now.Add(ttl)
+	s.lockouts.set(lk, meta)
 }

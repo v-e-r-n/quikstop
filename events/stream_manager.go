@@ -6,7 +6,10 @@ import (
 	"github.com/google/uuid"
 )
 
-const defaultMaxConnsPerClient = 16
+const (
+	defaultMaxConnsPerClient = 16
+	defaultMaxTotalConns     = 10_000
+)
 
 // StreamManagerOption configures a StreamManager.
 type StreamManagerOption func(*StreamManager)
@@ -22,6 +25,17 @@ func WithMaxConnsPerClient(max int) StreamManagerOption {
 	}
 }
 
+// WithMaxTotalConns sets the global maximum concurrent SSE connections across all clients.
+// When exceeded, new connections fail closed (Connect returns nil; NewSSEHandler returns 503).
+// Defaults to 10,000.
+func WithMaxTotalConns(max int) StreamManagerOption {
+	return func(sm *StreamManager) {
+		if max > 0 {
+			sm.maxTotalConns = max
+		}
+	}
+}
+
 // StreamManager manages client connections and broadcasting.
 type StreamManager struct {
 	mu                sync.RWMutex
@@ -29,6 +43,7 @@ type StreamManager struct {
 	connIndex         map[string]string                 // connID -> clientID (O(1) Disconnect)
 	nextSeq           uint64
 	maxConnsPerClient int
+	maxTotalConns     int
 }
 
 // NewStreamManager creates a new StreamManager.
@@ -37,6 +52,7 @@ func NewStreamManager(opts ...StreamManagerOption) *StreamManager {
 		clientConnections: make(map[string]map[string]*Connection),
 		connIndex:         make(map[string]string),
 		maxConnsPerClient: defaultMaxConnsPerClient,
+		maxTotalConns:     defaultMaxTotalConns,
 	}
 	for _, opt := range opts {
 		opt(sm)
@@ -45,9 +61,18 @@ func NewStreamManager(opts ...StreamManagerOption) *StreamManager {
 }
 
 // Connect registers a new client session connection.
+// Returns nil if the global maxTotalConns limit has been reached (fail-closed).
 func (sm *StreamManager) Connect(session ClientSession) *Connection {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+
+	conns := sm.clientConnections[session.ClientID]
+	willEvictOwn := sm.maxConnsPerClient > 0 && len(conns) >= sm.maxConnsPerClient
+
+	// Fail closed when global connection cap is reached and this connect would increase total count.
+	if !willEvictOwn && sm.maxTotalConns > 0 && len(sm.connIndex) >= sm.maxTotalConns {
+		return nil
+	}
 
 	sm.nextSeq++
 	conn := &Connection{
@@ -57,14 +82,13 @@ func (sm *StreamManager) Connect(session ClientSession) *Connection {
 		seq:     sm.nextSeq,
 	}
 
-	conns, ok := sm.clientConnections[session.ClientID]
-	if !ok {
+	if conns == nil {
 		conns = make(map[string]*Connection)
 		sm.clientConnections[session.ClientID] = conns
 	}
 
-	// Enforce per-client connection cap by closing and evicting the oldest connection.
-	if sm.maxConnsPerClient > 0 && len(conns) >= sm.maxConnsPerClient {
+	// Enforce per-client connection cap by closing and evicting this client's oldest connection.
+	if willEvictOwn {
 		var oldest *Connection
 		for _, c := range conns {
 			if oldest == nil || c.seq < oldest.seq {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/v-e-r-n/quikstop/core"
 )
 
 type ContextKey string
@@ -36,8 +37,9 @@ func validateSecret(secret []byte) error {
 }
 
 // Claims represents the standard JWT claims model.
+// UserID mirrors RegisteredClaims.Subject ("sub") without emitting a duplicate JSON key.
 type Claims struct {
-	UserID    string `json:"sub"`
+	UserID    string `json:"-"`
 	ScopeID   string `json:"scope_id,omitempty"`
 	TokenType string `json:"type,omitempty"`
 	jwt.RegisteredClaims
@@ -50,6 +52,9 @@ func Generate(userID string, secret []byte, ttl time.Duration, scopeID ...string
 	}
 	if strings.TrimSpace(userID) == "" {
 		return "", errors.New("user id is required")
+	}
+	if ttl <= 0 {
+		return "", errors.New("jwt ttl must be positive")
 	}
 	claims := Claims{
 		UserID:    userID,
@@ -76,6 +81,9 @@ func GenerateRefreshToken(userID string, secret []byte, ttl time.Duration) (stri
 	if strings.TrimSpace(userID) == "" {
 		return "", time.Time{}, errors.New("user id is required")
 	}
+	if ttl <= 0 {
+		return "", time.Time{}, errors.New("jwt ttl must be positive")
+	}
 	expiresAt := time.Now().Add(ttl)
 	claims := Claims{
 		UserID:    userID,
@@ -96,19 +104,20 @@ func verifyRaw(tokenStr string, secret []byte) (*Claims, error) {
 		return nil, err
 	}
 	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+		if t.Method != jwt.SigningMethodHS256 {
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 		}
 		return secret, nil
-	}, jwt.WithExpirationRequired())
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithExpirationRequired())
 	if err != nil {
 		return nil, ErrInvalidToken
 	}
 
 	claims, ok := token.Claims.(*Claims)
-	if !ok || !token.Valid || strings.TrimSpace(claims.UserID) == "" || claims.ExpiresAt == nil {
+	if !ok || !token.Valid || strings.TrimSpace(claims.Subject) == "" || claims.ExpiresAt == nil {
 		return nil, ErrInvalidToken
 	}
+	claims.UserID = claims.Subject
 	return claims, nil
 }
 
@@ -117,6 +126,9 @@ func verifyRaw(tokenStr string, secret []byte) (*Claims, error) {
 func Verify(tokenStr string, secret []byte) (*Claims, error) {
 	claims, err := verifyRaw(tokenStr, secret)
 	if err != nil {
+		if errors.Is(err, ErrWeakSecret) {
+			return nil, ErrWeakSecret
+		}
 		return nil, ErrInvalidToken
 	}
 	if claims.TokenType != "access" {
@@ -129,10 +141,13 @@ func Verify(tokenStr string, secret []byte) (*Claims, error) {
 func VerifyRefreshToken(tokenStr string, secret []byte) (string, error) {
 	claims, err := verifyRaw(tokenStr, secret)
 	if err != nil {
-		return "", errors.New("invalid refresh token")
+		if errors.Is(err, ErrWeakSecret) {
+			return "", ErrWeakSecret
+		}
+		return "", fmt.Errorf("invalid refresh token: %w", ErrInvalidToken)
 	}
 	if claims.TokenType != "refresh" {
-		return "", errors.New("not a refresh token")
+		return "", fmt.Errorf("not a refresh token: %w", ErrInvalidToken)
 	}
 	return claims.UserID, nil
 }
@@ -184,19 +199,25 @@ func Middleware(secret []byte, opts ...MiddlewareOption) func(http.Handler) http
 	for _, opt := range opts {
 		opt(&cfg)
 	}
+	secretCopy := make([]byte, len(secret))
+	copy(secretCopy, secret)
+	if len(secretCopy) < MinSecretLength {
+		core.Logger().Warn("jwt.Middleware initialized with secret shorter than MinSecretLength; all requests will be rejected",
+			"component", "jwt",
+			"min_bytes", MinSecretLength,
+		)
+	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			tokenStr := ""
 
-			// 1. Check Authorization: Bearer <token>
-			authHeader := r.Header.Get("Authorization")
+			// 1. Check strict Authorization: Bearer <token>
+			authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
 			if authHeader != "" {
-				parts := strings.Split(authHeader, " ")
-				if len(parts) == 2 && strings.ToLower(parts[0]) == "bearer" {
-					tokenStr = parts[1]
-				} else {
-					tokenStr = strings.TrimPrefix(authHeader, "Bearer ")
+				parts := strings.SplitN(authHeader, " ", 2)
+				if len(parts) == 2 && strings.EqualFold(parts[0], "bearer") {
+					tokenStr = strings.TrimSpace(parts[1])
 				}
 			}
 
@@ -206,12 +227,14 @@ func Middleware(secret []byte, opts ...MiddlewareOption) func(http.Handler) http
 			}
 
 			if tokenStr == "" {
+				w.Header().Set("WWW-Authenticate", "Bearer")
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
 
-			claims, err := Verify(tokenStr, secret)
+			claims, err := Verify(tokenStr, secretCopy)
 			if err != nil {
+				w.Header().Set("WWW-Authenticate", "Bearer")
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -247,6 +270,9 @@ func Middleware(secret []byte, opts ...MiddlewareOption) func(http.Handler) http
 
 // UserIDFromContext retrieves the authenticated user ID string from context.
 func UserIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
 	if val, ok := ctx.Value(UserIDContextKey).(string); ok {
 		return val
 	}
@@ -255,6 +281,9 @@ func UserIDFromContext(ctx context.Context) string {
 
 // ScopeIDFromContext retrieves the scope / org / squad ID string from context.
 func ScopeIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
 	if val, ok := ctx.Value(ScopeIDContextKey).(string); ok {
 		return val
 	}

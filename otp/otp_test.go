@@ -2,6 +2,8 @@ package otp_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -14,6 +16,11 @@ import (
 
 	"github.com/v-e-r-n/quikstop/otp"
 )
+
+func testHashTag(key string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(key))))
+	return "{" + hex.EncodeToString(sum[:]) + "}"
+}
 
 type mockDeliverer struct {
 	lastRecipient string
@@ -258,7 +265,7 @@ func TestKeeper_CooldownAndBoundedStore(t *testing.T) {
 	if err := keeper.Knock(ctx, "c@example.com"); err != nil {
 		t.Fatalf("expected 3rd recipient Knock to evict LRU and succeed, got %v", err)
 	}
-	if _, err := store.Get(ctx, "a@example.com"); !errors.Is(err, otp.ErrNotFound) {
+	if _, err := store.Get(ctx, "token:"+testHashTag("a@example.com")); !errors.Is(err, otp.ErrNotFound) {
 		t.Fatalf("expected LRU entry a@example.com to be evicted, got err=%v", err)
 	}
 
@@ -371,7 +378,7 @@ func TestKeeper_CodeHashedAtRest(t *testing.T) {
 		t.Fatalf("Knock: %v", err)
 	}
 
-	meta, err := store.Get(ctx, recipient)
+	meta, err := store.Get(ctx, "token:"+testHashTag(recipient))
 	if err != nil {
 		t.Fatalf("store.Get: %v", err)
 	}
@@ -423,5 +430,88 @@ func TestHTTPHandler_LockedOutReturns429(t *testing.T) {
 	h.Verify(wVerify, httptest.NewRequest("POST", "/verify", strings.NewReader(`{"email":"lock@example.com","code":"123456"}`)))
 	if wVerify.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected 429 on locked Verify, got %d", wVerify.Code)
+	}
+}
+
+type failingDeliverer struct {
+	failRecipient string
+}
+
+func (d *failingDeliverer) Deliver(ctx context.Context, recipient, code string) error {
+	if recipient == d.failRecipient {
+		return errors.New("delivery failed")
+	}
+	return nil
+}
+
+func TestKeeper_ControlKeyNamespaceIsolation(t *testing.T) {
+	store := otp.NewMemoryStore()
+	deliverer := &failingDeliverer{failRecipient: "lockout:victim@example.com"}
+	keeper := otp.New(store, deliverer, otp.Config{
+		CodeLength:       6,
+		TTL:              5 * time.Minute,
+		MaxRetries:       2,
+		Cooldown:         1 * time.Minute,
+		LockoutThreshold: 2,
+		LockoutBase:      1 * time.Minute,
+		LockoutMax:       5 * time.Minute,
+	})
+
+	ctx := context.Background()
+	victim := "victim@example.com"
+
+	// Lock out victim@example.com (also sets cooldown)
+	if err := keeper.Knock(ctx, victim); err != nil {
+		t.Fatalf("initial Knock: %v", err)
+	}
+	_, _ = keeper.Verify(ctx, victim, "000001")
+	_, _ = keeper.Verify(ctx, victim, "000002")
+
+	if err := keeper.Knock(ctx, victim); !errors.Is(err, otp.ErrLockedOut) {
+		t.Fatalf("expected victim to be locked out, got %v", err)
+	}
+
+	// Attacker tries to overwrite/delete victim's lockout and cooldown control keys via prefixed recipients.
+	_ = keeper.Knock(ctx, "lockout:"+victim)  // fails delivery -> triggers rollback delete on token:lockout:<victim>
+	_ = keeper.Knock(ctx, "cooldown:"+victim) // succeeds -> writes token:cooldown:<victim>
+
+	// Victim must still be locked out and cooldown key must remain intact.
+	if err := keeper.Knock(ctx, victim); !errors.Is(err, otp.ErrLockedOut) {
+		t.Fatalf("expected victim to remain locked out after prefix-collision attack, got %v", err)
+	}
+	if _, err := store.Get(ctx, "cooldown:"+testHashTag(victim)); err != nil {
+		t.Fatalf("expected victim cooldown control key to remain intact, got %v", err)
+	}
+	// Distinct recipients differing only by braces must not collide in store keys.
+	if err := keeper.Knock(ctx, "{"+victim+"}"); err != nil {
+		t.Fatalf("expected distinct brace-wrapped recipient to not collide with victim lockout, got %v", err)
+	}
+}
+
+type failingStore struct {
+	err error
+}
+
+func (f *failingStore) Set(context.Context, string, otp.TokenMetadata) error    { return f.err }
+func (f *failingStore) Get(context.Context, string) (otp.TokenMetadata, error)  { return otp.TokenMetadata{}, f.err }
+func (f *failingStore) IncrementAttempts(context.Context, string) error         { return f.err }
+func (f *failingStore) Delete(context.Context, string) error                    { return f.err }
+
+func TestKeeper_FailsClosedOnStoreError(t *testing.T) {
+	storeErr := errors.New("redis connection refused")
+	keeper := otp.New(&failingStore{err: storeErr}, &mockDeliverer{}, otp.Config{
+		CodeLength:  6,
+		TTL:         5 * time.Minute,
+		MaxRetries:  3,
+		Cooldown:    30 * time.Second,
+		LockoutBase: time.Minute,
+	})
+
+	ctx := context.Background()
+	if err := keeper.Knock(ctx, "user@example.com"); !errors.Is(err, storeErr) {
+		t.Fatalf("expected Knock to fail closed with store error, got %v", err)
+	}
+	if ok, err := keeper.Verify(ctx, "user@example.com", "123456"); ok || !errors.Is(err, storeErr) {
+		t.Fatalf("expected Verify to fail closed with store error, got ok=%t err=%v", ok, err)
 	}
 }

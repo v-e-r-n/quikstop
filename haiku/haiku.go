@@ -31,8 +31,9 @@ var nouns = []string{
 	"finch", "osprey", "kestrel", "merlin", "harrier", "kite", "buzzard", "goshawk", "sparrowhawk", "condor",
 }
 
-// Generate creates a random Heroku-style identifier with a 4-char hex suffix.
+// Generate creates a human-friendly Heroku-style identifier with a 4-char hex suffix.
 // Example: "frosty-otter-2a3f"
+// Note: Uses math/rand/v2 and is intended for human-readable slugs, not cryptographic tokens or secrets.
 func Generate() string {
 	adj := adjectives[rand.N(len(adjectives))]
 	noun := nouns[rand.N(len(nouns))]
